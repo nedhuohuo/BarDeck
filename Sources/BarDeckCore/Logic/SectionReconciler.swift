@@ -1,0 +1,476 @@
+import CoreGraphics
+import Foundation
+
+/// 逻辑分组变更错误（设置页据此拦截非法拖放并给出明确引导）
+public enum SectionMutationError: Error, Equatable, Sendable {
+    /// 试图将图标直接拖入物理同步的「常驻可见区」
+    case visibleSectionIsPhysicallyManaged
+    /// 试图移动受系统保护的固定项（时钟、控制中心、隐私胶囊等）
+    case systemLockedItemImmutable
+    /// 目标项不存在于当前配置中
+    case itemNotFound
+}
+
+/// 单次对账结果：分别输出当前在线三区视图数据与更新后的全量持久化配置（含离线记忆）
+public struct ReconciledSections: Equatable, Sendable {
+    public let visibleItems: [ScannedMenuBarItem]
+    public let secondaryItems: [ScannedMenuBarItem]
+    public let hiddenItems: [ScannedMenuBarItem]
+    public let updatedPersistedConfigs: [MenuBarItemConfig]
+
+    public init(
+        visibleItems: [ScannedMenuBarItem],
+        secondaryItems: [ScannedMenuBarItem],
+        hiddenItems: [ScannedMenuBarItem],
+        updatedPersistedConfigs: [MenuBarItemConfig]
+    ) {
+        self.visibleItems = visibleItems
+        self.secondaryItems = secondaryItems
+        self.hiddenItems = hiddenItems
+        self.updatedPersistedConfigs = updatedPersistedConfigs
+    }
+}
+
+/// 菜单栏三区唯一真相源（SSOT）对账器与纯逻辑分组引擎
+public enum SectionReconciler {
+    /// 物理分隔边界容差（单位 pt）
+    public static let boundaryTolerance: Double = 2.0
+
+    private static let genericWindowNames: Set<String> = [
+        "item-0",
+        "statusitem"
+    ]
+
+    private static let lockedExactWindowNames: Set<String> = [
+        "Clock",
+        "ControlCenter",
+        "Siri",
+        "Spotlight",
+        "AudioVideoModule",
+        "PrivacyIndicator",
+        "SystemStatus",
+        "ScreenCapture",
+        "Battery",
+        "WiFi"
+    ]
+
+    private static let lockedBundleIdentifiers: Set<String> = [
+        "com.apple.Spotlight",
+        "com.apple.Siri",
+        "com.apple.WindowServer"
+    ]
+
+    private static let controlCenterDisplayNames: [String: String] = [
+        "Clock": "时钟",
+        "BentoBox-0": "控制中心",
+        "ControlCenter": "控制中心",
+        "WiFi": "Wi-Fi",
+        "Battery": "电池",
+        "Sound": "声音",
+        "FocusModes": "专注模式",
+        "Siri": "Siri",
+        "Spotlight": "聚焦搜索",
+        "AudioVideoModule": "隐私指示器",
+        "PrivacyIndicator": "隐私指示器",
+        "ScreenCapture": "屏幕录制指示器",
+        "SystemStatus": "系统状态"
+    ]
+
+    /// 判断是否为受 macOS 保护、不可移入二级悬浮栏或彻底隐藏的系统固定项（AC-06）
+    public static func isSystemLockedItem(
+        cgWindowName: String?,
+        ownerName: String,
+        bundleIdentifier: String?
+    ) -> Bool {
+        if let bundleID = bundleIdentifier, lockedBundleIdentifiers.contains(bundleID) {
+            return true
+        }
+        if let rawName = cgWindowName?.trimmingCharacters(in: .whitespacesAndNewlines), !rawName.isEmpty {
+            if lockedExactWindowNames.contains(rawName) || rawName.hasPrefix("BentoBox") {
+                return true
+            }
+        }
+        if ownerName == "WindowServer" || ownerName == "Spotlight" || ownerName == "Siri" {
+            return true
+        }
+        return false
+    }
+
+    /// 将扫描层原始窗口数据规范化为具备稳定 `itemKey` 的在线项。
+    /// 严禁把动态未读数（`axTitle`，例如微信 `" 40"`、钉钉 `"19"`）编入 `itemKey`。
+    public static func normalize(rawItems: [RawScannedMenuBarItem]) -> [ScannedMenuBarItem] {
+        let sortedRaw = rawItems.sorted { lhs, rhs in
+            if lhs.bounds.minX != rhs.bounds.minX {
+                return lhs.bounds.minX < rhs.bounds.minX
+            }
+            return lhs.windowID < rhs.windowID
+        }
+
+        var slotCounterByBundle: [String: Int] = [:]
+        var usedKeys: Set<String> = []
+        var fallbackCounter = 0
+        var result: [ScannedMenuBarItem] = []
+        result.reserveCapacity(sortedRaw.count)
+
+        for raw in sortedRaw {
+            let trimmedWindowName = raw.cgWindowName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let isControlCenterNative = !trimmedWindowName.isEmpty
+                && !genericWindowNames.contains(trimmedWindowName.lowercased())
+
+            let locked = isSystemLockedItem(
+                cgWindowName: raw.cgWindowName,
+                ownerName: raw.ownerName,
+                bundleIdentifier: raw.bundleIdentifier
+            )
+
+            let itemKey: String
+            let displayName: String
+            let isNameFallback: Bool
+
+            if isControlCenterNative {
+                let candidateKey = "system.cc.\(trimmedWindowName)"
+                if usedKeys.contains(candidateKey) {
+                    itemKey = "\(candidateKey)::\(raw.windowID)"
+                } else {
+                    itemKey = candidateKey
+                }
+                displayName = controlCenterDisplayName(for: trimmedWindowName)
+                isNameFallback = false
+            } else if let bundleID = raw.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !bundleID.isEmpty {
+                let trimmedAXID = raw.axIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if isStableAXIdentifier(trimmedAXID) {
+                    let candidateKey = "\(bundleID)::id::\(trimmedAXID)"
+                    if usedKeys.contains(candidateKey) {
+                        let ordinal = slotCounterByBundle[bundleID] ?? 0
+                        slotCounterByBundle[bundleID] = ordinal + 1
+                        itemKey = "\(bundleID)::slot::\(ordinal)"
+                    } else {
+                        itemKey = candidateKey
+                    }
+                } else {
+                    let ordinal = slotCounterByBundle[bundleID] ?? 0
+                    slotCounterByBundle[bundleID] = ordinal + 1
+                    itemKey = "\(bundleID)::slot::\(ordinal)"
+                }
+                let preferredName = raw.appDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if !preferredName.isEmpty {
+                    displayName = preferredName
+                } else if !raw.ownerName.isEmpty && raw.ownerName != "ControlCenter" {
+                    displayName = raw.ownerName
+                } else {
+                    displayName = bundleID
+                }
+                isNameFallback = false
+            } else {
+                fallbackCounter += 1
+                itemKey = "unattributed::wid::\(raw.windowID)"
+                displayName = "后台菜单项 #\(fallbackCounter)"
+                isNameFallback = true
+            }
+
+            usedKeys.insert(itemKey)
+
+            result.append(
+                ScannedMenuBarItem(
+                    itemKey: itemKey,
+                    windowID: raw.windowID,
+                    ownerPID: raw.ownerPID,
+                    ownerName: raw.ownerName,
+                    bundleIdentifier: raw.bundleIdentifier,
+                    cgWindowName: raw.cgWindowName,
+                    appName: displayName,
+                    isNameFallback: isNameFallback,
+                    isSystemLocked: locked,
+                    bounds: raw.bounds
+                )
+            )
+        }
+
+        return result
+    }
+
+    /// 核心 SSOT 对账：
+    /// 1. 排除 BarDeck 自身的触发图标与分隔符；
+    /// 2. 物理坐标位于 `triggerMinX - 2pt` 右侧（或系统锁定项）强制归入 `.visible`；
+    /// 3. 位于左侧的收纳池按持久化配置划入 `.secondary` 或 `.hidden`，新发现项默认追加至 `.secondary` 末尾；
+    /// 4. 未运行应用的离线 `.secondary` / `.hidden` 配置原样保留，重新启动后自动归位。
+    public static func reconcile(
+        scanned: [ScannedMenuBarItem],
+        persisted: [MenuBarItemConfig],
+        triggerMinX: Double,
+        ownWindowIDs: Set<UInt32>,
+        ownBundleID: String = "com.bardeck.app"
+    ) -> ReconciledSections {
+        let filtered = scanned.filter { item in
+            if ownWindowIDs.contains(item.windowID) {
+                return false
+            }
+            if let bundleID = item.bundleIdentifier, bundleID == ownBundleID {
+                return false
+            }
+            return true
+        }
+
+        var persistedByKey: [String: MenuBarItemConfig] = [:]
+        for config in persisted {
+            persistedByKey[config.itemKey] = config
+        }
+
+        var visibleRaw: [ScannedMenuBarItem] = []
+        var secondaryPairs: [(item: ScannedMenuBarItem, sortRank: Int, scanIdx: Int)] = []
+        var hiddenPairs: [(item: ScannedMenuBarItem, sortRank: Int, scanIdx: Int)] = []
+        var onlineKeys: Set<String> = []
+
+        for (index, item) in filtered.enumerated() {
+            onlineKeys.insert(item.itemKey)
+            let isPhysicallyVisible = item.bounds.minX >= triggerMinX - boundaryTolerance
+            if item.isSystemLocked || isPhysicallyVisible {
+                visibleRaw.append(item)
+                continue
+            }
+
+            if let existing = persistedByKey[item.itemKey], existing.section == .hidden {
+                hiddenPairs.append((item: item, sortRank: existing.orderIndex, scanIdx: index))
+            } else if let existing = persistedByKey[item.itemKey], existing.section == .secondary {
+                secondaryPairs.append((item: item, sortRank: existing.orderIndex, scanIdx: index))
+            } else {
+                // 新发现的收纳项默认追加至二级悬浮栏末尾
+                secondaryPairs.append((item: item, sortRank: Int.max, scanIdx: index))
+            }
+        }
+
+        let sortedVisible = visibleRaw.sorted { lhs, rhs in
+            if lhs.bounds.minX != rhs.bounds.minX {
+                return lhs.bounds.minX < rhs.bounds.minX
+            }
+            return lhs.windowID < rhs.windowID
+        }
+
+        let sortedSecondary = secondaryPairs.sorted { lhs, rhs in
+            if lhs.sortRank != rhs.sortRank {
+                return lhs.sortRank < rhs.sortRank
+            }
+            return lhs.scanIdx < rhs.scanIdx
+        }.map { $0.item }
+
+        let sortedHidden = hiddenPairs.sorted { lhs, rhs in
+            if lhs.sortRank != rhs.sortRank {
+                return lhs.sortRank < rhs.sortRank
+            }
+            return lhs.scanIdx < rhs.scanIdx
+        }.map { $0.item }
+
+        // 组装更新后的持久化配置：保留离线收纳记忆，在线项更新最新名称与紧凑序号
+        var updatedConfigs: [MenuBarItemConfig] = []
+
+        for (idx, item) in sortedVisible.enumerated() {
+            updatedConfigs.append(
+                MenuBarItemConfig(
+                    itemKey: item.itemKey,
+                    appName: item.appName,
+                    isNameFallback: item.isNameFallback,
+                    section: .visible,
+                    orderIndex: idx,
+                    isSystemLocked: item.isSystemLocked
+                )
+            )
+        }
+
+        // 合并在线与离线的 secondary 项，保留离线项的相对 orderIndex 记忆
+        let offlineSecondary = persisted
+            .filter { $0.section == .secondary && !onlineKeys.contains($0.itemKey) }
+            .sorted { $0.orderIndex < $1.orderIndex }
+
+        let mergedSecondary = mergeOnlineAndOffline(
+            online: sortedSecondary,
+            offline: offlineSecondary,
+            persistedByKey: persistedByKey,
+            section: .secondary
+        )
+        updatedConfigs.append(contentsOf: mergedSecondary)
+
+        let offlineHidden = persisted
+            .filter { $0.section == .hidden && !onlineKeys.contains($0.itemKey) }
+            .sorted { $0.orderIndex < $1.orderIndex }
+
+        let mergedHidden = mergeOnlineAndOffline(
+            online: sortedHidden,
+            offline: offlineHidden,
+            persistedByKey: persistedByKey,
+            section: .hidden
+        )
+        updatedConfigs.append(contentsOf: mergedHidden)
+
+        return ReconciledSections(
+            visibleItems: sortedVisible,
+            secondaryItems: sortedSecondary,
+            hiddenItems: sortedHidden,
+            updatedPersistedConfigs: updatedConfigs
+        )
+    }
+
+    /// 设置页 0ms 纯逻辑跨区移动与区内排序（拒绝直接拖入 `.visible` 与移动系统锁定项）
+    public static func moveItem(
+        itemKey: String,
+        to targetSection: MenuBarSection,
+        at targetIndex: Int?,
+        in configs: [MenuBarItemConfig]
+    ) -> Result<[MenuBarItemConfig], SectionMutationError> {
+        if targetSection == .visible {
+            return .failure(.visibleSectionIsPhysicallyManaged)
+        }
+
+        guard let existing = configs.first(where: { $0.itemKey == itemKey }) else {
+            return .failure(.itemNotFound)
+        }
+
+        if existing.isSystemLocked {
+            return .failure(.systemLockedItemImmutable)
+        }
+
+        var visibleList = configs
+            .filter { $0.section == .visible && $0.itemKey != itemKey }
+            .sorted { $0.orderIndex < $1.orderIndex }
+        var secondaryList = configs
+            .filter { $0.section == .secondary && $0.itemKey != itemKey }
+            .sorted { $0.orderIndex < $1.orderIndex }
+        var hiddenList = configs
+            .filter { $0.section == .hidden && $0.itemKey != itemKey }
+            .sorted { $0.orderIndex < $1.orderIndex }
+
+        var moved = existing
+        moved.section = targetSection
+
+        if targetSection == .secondary {
+            let clamped = clampedInsertionIndex(targetIndex, count: secondaryList.count)
+            secondaryList.insert(moved, at: clamped)
+        } else {
+            let clamped = clampedInsertionIndex(targetIndex, count: hiddenList.count)
+            hiddenList.insert(moved, at: clamped)
+        }
+
+        visibleList = reindex(visibleList, section: .visible)
+        secondaryList = reindex(secondaryList, section: .secondary)
+        hiddenList = reindex(hiddenList, section: .hidden)
+
+        return .success(visibleList + secondaryList + hiddenList)
+    }
+
+    /// 键盘与 VoiceOver 快捷调序（向左移一位 `offset = -1` / 向右移一位 `offset = +1`）
+    public static func nudgeItem(
+        itemKey: String,
+        offset: Int,
+        in configs: [MenuBarItemConfig]
+    ) -> Result<[MenuBarItemConfig], SectionMutationError> {
+        guard let existing = configs.first(where: { $0.itemKey == itemKey }) else {
+            return .failure(.itemNotFound)
+        }
+        if existing.isSystemLocked {
+            return .failure(.systemLockedItemImmutable)
+        }
+        if existing.section == .visible {
+            return .failure(.visibleSectionIsPhysicallyManaged)
+        }
+
+        let siblings = configs
+            .filter { $0.section == existing.section }
+            .sorted { $0.orderIndex < $1.orderIndex }
+        guard let currentIndex = siblings.firstIndex(where: { $0.itemKey == itemKey }) else {
+            return .failure(.itemNotFound)
+        }
+
+        let maxIndex = max(0, siblings.count - 1)
+        let destination = min(max(0, currentIndex + offset), maxIndex)
+        return moveItem(itemKey: itemKey, to: existing.section, at: destination, in: configs)
+    }
+
+    private static func controlCenterDisplayName(for cgWindowName: String) -> String {
+        if let mapped = controlCenterDisplayNames[cgWindowName] {
+            return mapped
+        }
+        if cgWindowName.hasPrefix("BentoBox") {
+            return "控制中心"
+        }
+        return cgWindowName
+    }
+
+    /// 排除空串、纯数字与明显带计数波动的 AX Identifier，确保 `itemKey` 不随未读数抖动
+    private static func isStableAXIdentifier(_ identifier: String) -> Bool {
+        guard !identifier.isEmpty else {
+            return false
+        }
+        let hasLetter = identifier.unicodeScalars.contains { CharacterSet.letters.contains($0) }
+        guard hasLetter else {
+            return false
+        }
+        // 包含空格后跟数字（如 "WeChat 40"）视为易变标题而非稳定标识符
+        let parts = identifier.split(separator: " ")
+        if parts.count > 1, let last = parts.last, last.allSatisfy({ $0.isNumber }) {
+            return false
+        }
+        return true
+    }
+
+    private static func mergeOnlineAndOffline(
+        online: [ScannedMenuBarItem],
+        offline: [MenuBarItemConfig],
+        persistedByKey: [String: MenuBarItemConfig],
+        section: MenuBarSection
+    ) -> [MenuBarItemConfig] {
+        var entries: [(config: MenuBarItemConfig, rank: Int, isOnline: Bool, seq: Int)] = []
+        var seq = 0
+
+        for item in online {
+            let rank = persistedByKey[item.itemKey]?.orderIndex ?? (Int.max - 10_000 + seq)
+            let config = MenuBarItemConfig(
+                itemKey: item.itemKey,
+                appName: item.appName,
+                isNameFallback: item.isNameFallback,
+                section: section,
+                orderIndex: rank,
+                isSystemLocked: item.isSystemLocked
+            )
+            entries.append((config: config, rank: rank, isOnline: true, seq: seq))
+            seq += 1
+        }
+
+        for off in offline {
+            entries.append((config: off, rank: off.orderIndex, isOnline: false, seq: seq))
+            seq += 1
+        }
+
+        entries.sort { lhs, rhs in
+            if lhs.rank != rhs.rank {
+                return lhs.rank < rhs.rank
+            }
+            if lhs.isOnline != rhs.isOnline {
+                return lhs.isOnline
+            }
+            return lhs.seq < rhs.seq
+        }
+
+        return entries.enumerated().map { idx, entry in
+            var copy = entry.config
+            copy.section = section
+            copy.orderIndex = idx
+            return copy
+        }
+    }
+
+    private static func clampedInsertionIndex(_ targetIndex: Int?, count: Int) -> Int {
+        guard let raw = targetIndex else {
+            return count
+        }
+        return min(max(0, raw), count)
+    }
+
+    private static func reindex(_ items: [MenuBarItemConfig], section: MenuBarSection) -> [MenuBarItemConfig] {
+        items.enumerated().map { idx, item in
+            var copy = item
+            copy.section = section
+            copy.orderIndex = idx
+            return copy
+        }
+    }
+}
