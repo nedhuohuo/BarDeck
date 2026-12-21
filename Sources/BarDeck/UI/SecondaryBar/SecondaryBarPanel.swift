@@ -39,6 +39,8 @@ private final class OpaqueFallbackContainerView: NSView {
 @MainActor
 final class SecondaryBarPanel: NSPanel {
     var onDismissRequested: (() -> Void)?
+    /// 本地键盘拦截回调（返回 true 表示已消费按键，用于方向键/Return/Space 导航）
+    var onLocalKeyDown: ((NSEvent) -> Bool)?
     /// 提供顶部触发图标所在窗口矩形，避免点击触发图标时外部点击监听与切换动作冲突
     var triggerWindowFrameProvider: (() -> CGRect?)?
 
@@ -109,6 +111,7 @@ final class SecondaryBarPanel: NSPanel {
             alphaValue = 0.0
             orderFrontRegardless()
             makeKey()
+            makeFirstResponder(hostingView)
             isShowing = true
 
             NSAnimationContext.runAnimationGroup { context in
@@ -234,6 +237,9 @@ final class SecondaryBarPanel: NSPanel {
             guard let self, self.isShowing else { return event }
             if event.keyCode == 53 { // Escape
                 self.onDismissRequested?()
+                return nil
+            }
+            if self.onLocalKeyDown?(event) == true {
                 return nil
             }
             return event

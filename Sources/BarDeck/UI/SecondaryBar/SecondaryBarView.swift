@@ -102,19 +102,61 @@ private final class SlotMouseCatcherView: NSView {
     }
 }
 
+/// 二级悬浮条键盘焦点导航状态（由协调器按次打开会话重置，配合面板本地键盘监听在非激活态即刻响应方向键）
+@MainActor
+final class SecondaryBarNavigationState: ObservableObject {
+    @Published var isKeyboardFocusVisible: Bool = false
+    @Published var focusedIndex: Int? = nil
+
+    func reset() {
+        isKeyboardFocusVisible = false
+        focusedIndex = nil
+    }
+
+    func moveHorizontal(delta: Int, itemCount: Int) {
+        guard itemCount > 0 else { return }
+        if !isKeyboardFocusVisible || focusedIndex == nil {
+            isKeyboardFocusVisible = true
+            focusedIndex = delta < 0 ? (itemCount - 1) : 0
+            return
+        }
+        guard let current = focusedIndex else { return }
+        focusedIndex = min(max(0, current + delta), itemCount - 1)
+    }
+
+    func moveVertical(rowDelta: Int, rows: [[SecondaryBarSlotLayout]]) {
+        guard !rows.isEmpty else { return }
+        if !isKeyboardFocusVisible || focusedIndex == nil {
+            isKeyboardFocusVisible = true
+            focusedIndex = rows[0].first?.itemIndex ?? 0
+            return
+        }
+        guard let current = focusedIndex else { return }
+        for (rowIdx, row) in rows.enumerated() {
+            if let colIdx = row.firstIndex(where: { $0.itemIndex == current }) {
+                let targetRow = min(max(0, rowIdx + rowDelta), rows.count - 1)
+                let targetSlots = rows[targetRow]
+                let clampedCol = min(colIdx, max(0, targetSlots.count - 1))
+                if clampedCol < targetSlots.count {
+                    focusedIndex = targetSlots[clampedCol].itemIndex
+                }
+                return
+            }
+        }
+    }
+}
+
 /// 二级悬浮条主内容视图（支持空态胶囊、单行/≤3行折行/102pt 滚动、固定尾部工具区与键盘/VoiceOver 导航）
 struct SecondaryBarView: View {
+    let openSessionID: UInt64
     let items: [SecondaryBarDisplayItem]
     let layout: SecondaryBarLayoutResult
     let backingScaleFactor: Double
+    @ObservedObject var navigationState: SecondaryBarNavigationState
     let onItemClick: (ScannedMenuBarItem, SecondaryClickKind) -> Void
     let onInPlaceExpand: () -> Void
     let onOpenSettings: () -> Void
     let onDismiss: () -> Void
-
-    @State private var focusedIndex: Int = 0
-    /// 仅在键盘方向键/焦点导航激活后显示 2px 焦点环，避免鼠标呼出时首项常驻蓝框
-    @State private var isKeyboardFocusVisible: Bool = false
 
     var body: some View {
         Group {
@@ -123,6 +165,9 @@ struct SecondaryBarView: View {
             } else {
                 populatedBarView
             }
+        }
+        .onChange(of: openSessionID) { _, _ in
+            navigationState.reset()
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("BarDeck 二级悬浮条，共 \(items.count) 个应用图标")
@@ -225,10 +270,10 @@ struct SecondaryBarView: View {
                                 slotWidth: CGFloat(slot.width),
                                 slotHeight: CGFloat(slot.height),
                                 backingScaleFactor: backingScaleFactor,
-                                isKeyboardFocused: isKeyboardFocusVisible && focusedIndex == slot.itemIndex,
+                                isKeyboardFocused: navigationState.isKeyboardFocusVisible
+                                    && navigationState.focusedIndex == slot.itemIndex,
                                 onTrigger: { kind in
-                                    isKeyboardFocusVisible = false
-                                    focusedIndex = slot.itemIndex
+                                    navigationState.reset()
                                     onItemClick(entry.item, kind)
                                 }
                             )
@@ -283,39 +328,20 @@ struct SecondaryBarView: View {
     }
 
     private func moveFocus(delta: Int) {
-        guard !items.isEmpty else { return }
-        if !isKeyboardFocusVisible {
-            isKeyboardFocusVisible = true
-            focusedIndex = 0
-            return
-        }
-        let next = min(max(0, focusedIndex + delta), items.count - 1)
-        focusedIndex = next
+        navigationState.moveHorizontal(delta: delta, itemCount: items.count)
     }
 
     private func moveFocusVertically(rowDelta: Int) {
-        guard !layout.rows.isEmpty else { return }
-        if !isKeyboardFocusVisible {
-            isKeyboardFocusVisible = true
-            focusedIndex = 0
-            return
-        }
-        for (rowIdx, row) in layout.rows.enumerated() {
-            if let colIdx = row.firstIndex(where: { $0.itemIndex == focusedIndex }) {
-                let targetRow = min(max(0, rowIdx + rowDelta), layout.rows.count - 1)
-                let targetSlots = layout.rows[targetRow]
-                let clampedCol = min(colIdx, max(0, targetSlots.count - 1))
-                if clampedCol < targetSlots.count {
-                    focusedIndex = targetSlots[clampedCol].itemIndex
-                }
-                return
-            }
-        }
+        navigationState.moveVertical(rowDelta: rowDelta, rows: layout.rows)
     }
 
     private func triggerFocusedItem(kind: SecondaryClickKind) {
-        guard focusedIndex >= 0 && focusedIndex < items.count else { return }
-        onItemClick(items[focusedIndex].item, kind)
+        guard navigationState.isKeyboardFocusVisible,
+              let idx = navigationState.focusedIndex,
+              idx >= 0 && idx < items.count else {
+            return
+        }
+        onItemClick(items[idx].item, kind)
     }
 }
 

@@ -36,10 +36,29 @@ public enum SectionReconciler {
     /// 物理分隔边界容差（单位 pt）
     public static let boundaryTolerance: Double = 2.0
 
-    private static let genericWindowNames: Set<String> = [
-        "item-0",
-        "statusitem"
-    ]
+    private static func isGenericWindowName(_ trimmedName: String) -> Bool {
+        let lower = trimmedName.lowercased()
+        if lower == "statusitem" {
+            return true
+        }
+        if lower.hasPrefix("item-") {
+            let suffix = lower.dropFirst(5)
+            return !suffix.isEmpty && suffix.allSatisfy(\.isNumber)
+        }
+        return false
+    }
+
+    /// 严格判定是否属于真正的系统 Control Center 原生模块：
+    /// 必须满足 `bundleIdentifier == nil || bundleIdentifier == "com.apple.controlcenter"`，
+    /// 防止 Control Center 代理托管的第三方应用（带有第三方 bundleID）被误归为 `system.cc.*` 或误锁。
+    private static func isControlCenterOwned(ownerName: String, bundleIdentifier: String?) -> Bool {
+        let trimmedBundle = bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasThirdPartyBundle = trimmedBundle.map { !$0.isEmpty && $0 != controlCenterBundleIdentifier } ?? false
+        if hasThirdPartyBundle {
+            return false
+        }
+        return controlCenterOwnerNames.contains(ownerName) || trimmedBundle == controlCenterBundleIdentifier
+    }
 
     private static let lockedExactWindowNames: Set<String> = [
         "Clock",
@@ -93,9 +112,8 @@ public enum SectionReconciler {
             return true
         }
         if let rawName = cgWindowName?.trimmingCharacters(in: .whitespacesAndNewlines), !rawName.isEmpty {
-            let isHostedByControlCenter = controlCenterOwnerNames.contains(ownerName)
-                || bundleIdentifier == controlCenterBundleIdentifier
-            if isHostedByControlCenter && (lockedExactWindowNames.contains(rawName) || rawName.hasPrefix("BentoBox")) {
+            let isCCOwned = isControlCenterOwned(ownerName: ownerName, bundleIdentifier: bundleIdentifier)
+            if isCCOwned && (lockedExactWindowNames.contains(rawName) || rawName.hasPrefix("BentoBox")) {
                 return true
             }
         }
@@ -123,12 +141,11 @@ public enum SectionReconciler {
 
         for raw in sortedRaw {
             let trimmedWindowName = raw.cgWindowName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let isHostedByControlCenter = controlCenterOwnerNames.contains(raw.ownerName)
-                || raw.bundleIdentifier == controlCenterBundleIdentifier
-            // 仅 Control Center 宿主窗口允许归入原生系统模块，防止第三方应用的非泛用窗口名被劫持为 system.cc.*
-            let isControlCenterNative = isHostedByControlCenter
+            let isCCOwned = isControlCenterOwned(ownerName: raw.ownerName, bundleIdentifier: raw.bundleIdentifier)
+            // 仅 Control Center 原生模块允许归入 system.cc.*；排除 Item-<数字> / statusitem 泛用名及任何第三方 bundleID
+            let isControlCenterNative = isCCOwned
                 && !trimmedWindowName.isEmpty
-                && !genericWindowNames.contains(trimmedWindowName.lowercased())
+                && !isGenericWindowName(trimmedWindowName)
 
             let locked = isSystemLockedItem(
                 cgWindowName: raw.cgWindowName,

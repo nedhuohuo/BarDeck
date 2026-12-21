@@ -51,12 +51,19 @@ final class BarDeckController: ObservableObject {
     private var logoutCheckTask: Task<Void, Never>?
 
     private var inPlaceCollapseMouseMonitor: Any?
+    private var inPlaceCollapseLocalMouseMonitor: Any?
     private var inPlaceCollapseLocalKeyMonitor: Any?
+    private var secondaryBarOpenSessionID: UInt64 = 0
+    private var currentSecondaryBarLayout: SecondaryBarLayoutResult?
+    private let secondaryBarNavigationState = SecondaryBarNavigationState()
 
     private lazy var secondaryBarPanel: SecondaryBarPanel = {
         let panel = SecondaryBarPanel()
         panel.onDismissRequested = { [weak self] in
             self?.closeSecondaryBar()
+        }
+        panel.onLocalKeyDown = { [weak self] event in
+            self?.handleSecondaryBarLocalKeyDown(event) ?? false
         }
         panel.triggerWindowFrameProvider = { [weak self] in
             self?.statusBarManager.triggerWindowFrameInAppKit()
@@ -191,8 +198,8 @@ final class BarDeckController: ObservableObject {
             removeInPlaceAutoCollapseMonitors()
         }
 
-        // 若屏幕录制权限在运行期被撤销（含月度复审拒绝），立即无崩溃关闭悬浮条并平滑降级
-        if operationalMode != .full && isSecondaryBarOpen {
+        // 若屏幕录制权限在运行期被撤销（含月度复审拒绝），无条件取消在途悬浮条任务并平滑降级
+        if operationalMode != .full {
             closeSecondaryBar(animated: false)
         }
 
@@ -257,9 +264,8 @@ final class BarDeckController: ObservableObject {
             cancelPromoteToVisible()
         }
 
-        if isSecondaryBarOpen {
-            closeSecondaryBar(animated: false)
-        }
+        // 无条件取消在途悬浮条扫描/抓图任务，防止与原位展开竞态
+        closeSecondaryBar(animated: false)
 
         if statusBarManager.curtainState == .expanded {
             collapseInPlaceExpand()
@@ -376,14 +382,29 @@ final class BarDeckController: ObservableObject {
             guard let self else { return }
             await self.performMenuBarScanAsync(capturePreviewIcons: false)
 
-            // 阻塞 #11：扫描完成后必须复检 operationalMode == .full，若期间权限被撤绝不弹出悬浮条
-            guard !self.isTerminating, !Task.isCancelled else { return }
+            // 异步扫描返回后统一复检全部互斥条件，杜绝与原位展开、引导 Sheet、权限撤销或退出态冲突
+            guard !self.isTerminating,
+                  !Task.isCancelled,
+                  !self.isInPlaceExpanded,
+                  self.promoteToVisibleItem == nil else {
+                return
+            }
             self.syncPermissionsAndRuntimeState()
-            guard self.operationalMode == .full else { return }
+            guard self.operationalMode == .full,
+                  !self.isInPlaceExpanded,
+                  self.promoteToVisibleItem == nil,
+                  !self.isTerminating else {
+                return
+            }
             guard let geometry = self.currentActiveGeometry(),
                   let layout = self.buildSecondaryBarLayout(geometry: geometry) else {
                 return
             }
+
+            // 每次打开递增会话 ID 并清空键盘焦点环状态，避免残留上次蓝框
+            self.secondaryBarOpenSessionID &+= 1
+            self.secondaryBarNavigationState.reset()
+            self.currentSecondaryBarLayout = layout
 
             self.isSecondaryBarOpen = true
             self.statusBarManager.updateSecondaryBarOpenState(true)
@@ -438,9 +459,12 @@ final class BarDeckController: ObservableObject {
     }
 
     func closeSecondaryBar(animated: Bool = true) {
+        // 无条件取消在途悬浮条扫描/刷新/抓图任务，不以 isSecondaryBarOpen 为前置拦截
         secondaryRefreshTask?.cancel()
         secondaryRefreshTask = nil
         iconCaptureService.cancelInFlightCapture()
+        currentSecondaryBarLayout = nil
+        secondaryBarNavigationState.reset()
 
         if isSecondaryBarOpen {
             isSecondaryBarOpen = false
@@ -465,6 +489,7 @@ final class BarDeckController: ObservableObject {
               let layout = buildSecondaryBarLayout(geometry: geometry) else {
             return
         }
+        currentSecondaryBarLayout = layout
         let view = makeSecondaryBarView(layout: layout, backingScale: geometry.backingScaleFactor)
         secondaryBarPanel.updateContent(rootView: view, layout: layout)
     }
@@ -500,9 +525,11 @@ final class BarDeckController: ObservableObject {
             )
         }
         return SecondaryBarView(
+            openSessionID: secondaryBarOpenSessionID,
             items: displayItems,
             layout: layout,
             backingScaleFactor: backingScale,
+            navigationState: secondaryBarNavigationState,
             onItemClick: { [weak self] item, kind in
                 self?.handleSecondaryItemClick(item: item, kind: kind)
             },
@@ -518,6 +545,47 @@ final class BarDeckController: ObservableObject {
                 self?.closeSecondaryBar()
             }
         )
+    }
+
+    /// 面板打开后的本地键盘导航入口：非激活面板直接按方向键即可激活焦点环并导航，Return/Space 触发当前项
+    private func handleSecondaryBarLocalKeyDown(_ event: NSEvent) -> Bool {
+        guard isSecondaryBarOpen, let layout = currentSecondaryBarLayout else {
+            return false
+        }
+        if layout.isEmptyCapsule {
+            if event.keyCode == 36 || event.keyCode == 49 { // Return / Space 触发「去设置分组」
+                closeSecondaryBar(animated: false)
+                openSettingsWindow(tab: .grouping)
+                return true
+            }
+            return false
+        }
+
+        switch event.keyCode {
+        case 123: // Left Arrow
+            secondaryBarNavigationState.moveHorizontal(delta: -1, itemCount: secondaryItems.count)
+            return true
+        case 124: // Right Arrow
+            secondaryBarNavigationState.moveHorizontal(delta: 1, itemCount: secondaryItems.count)
+            return true
+        case 126: // Up Arrow
+            secondaryBarNavigationState.moveVertical(rowDelta: -1, rows: layout.rows)
+            return true
+        case 125: // Down Arrow
+            secondaryBarNavigationState.moveVertical(rowDelta: 1, rows: layout.rows)
+            return true
+        case 36, 49: // Return / Space
+            guard secondaryBarNavigationState.isKeyboardFocusVisible,
+                  let idx = secondaryBarNavigationState.focusedIndex,
+                  idx >= 0 && idx < secondaryItems.count else {
+                return false
+            }
+            let kind: SecondaryClickKind = event.modifierFlags.contains(.control) ? .right : .left
+            handleSecondaryItemClick(item: secondaryItems[idx], kind: kind)
+            return true
+        default:
+            return false
+        }
     }
 
     /// 分层点击转发（带互斥防重入与退出取消守卫）
@@ -594,9 +662,7 @@ final class BarDeckController: ObservableObject {
         guard !isTerminating, operationalMode != .blockedOnboarding, !item.isSystemLocked else {
             return
         }
-        if isSecondaryBarOpen {
-            closeSecondaryBar(animated: false)
-        }
+        closeSecondaryBar(animated: false)
         removeInPlaceAutoCollapseMonitors()
         promoteToVisibleItem = item
         setCurtainStateAndSync(.expanded)
@@ -744,9 +810,7 @@ final class BarDeckController: ObservableObject {
         logoutFallbackHint = nil
         logoutCheckTask?.cancel()
 
-        if isSecondaryBarOpen {
-            closeSecondaryBar(animated: false)
-        }
+        closeSecondaryBar(animated: false)
         if operationalMode != .blockedOnboarding {
             setCurtainStateAndSync(.expanded)
         }
@@ -776,9 +840,7 @@ final class BarDeckController: ObservableObject {
         if promoteToVisibleItem != nil {
             promoteToVisibleItem = nil
         }
-        if isSecondaryBarOpen {
-            closeSecondaryBar(animated: false)
-        }
+        closeSecondaryBar(animated: false)
         if isInPlaceExpanded {
             collapseInPlaceExpand()
         }
@@ -873,9 +935,7 @@ final class BarDeckController: ObservableObject {
     }
 
     func openSettingsWindow(tab: SettingsTabID? = nil) {
-        if isSecondaryBarOpen {
-            closeSecondaryBar(animated: false)
-        }
+        closeSecondaryBar(animated: false)
         syncPermissionsAndRuntimeState()
 
         if let targetTab = tab {
@@ -1005,6 +1065,22 @@ final class BarDeckController: ObservableObject {
             }
         }
 
+        // 补充本地鼠标抬起监听：点击 BarDeck 自身设置窗/引导窗（非触发图标本身）同样自动收起原位展开
+        inPlaceCollapseLocalMouseMonitor = NSEvent.addLocalMonitorForEvents(
+            matching: [.leftMouseUp, .rightMouseUp]
+        ) { [weak self] event in
+            guard let self, !self.isTerminating, self.isInPlaceExpanded, self.promoteToVisibleItem == nil else {
+                return event
+            }
+            let point = NSEvent.mouseLocation
+            if let triggerFrame = self.statusBarManager.triggerWindowFrameInAppKit(),
+               triggerFrame.insetBy(dx: -2, dy: -2).contains(point) {
+                return event
+            }
+            self.collapseInPlaceExpand()
+            return event
+        }
+
         inPlaceCollapseLocalKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self, self.isInPlaceExpanded, self.promoteToVisibleItem == nil else {
                 return event
@@ -1050,6 +1126,10 @@ final class BarDeckController: ObservableObject {
         if let monitor = inPlaceCollapseMouseMonitor {
             NSEvent.removeMonitor(monitor)
             inPlaceCollapseMouseMonitor = nil
+        }
+        if let monitor = inPlaceCollapseLocalMouseMonitor {
+            NSEvent.removeMonitor(monitor)
+            inPlaceCollapseLocalMouseMonitor = nil
         }
         if let monitor = inPlaceCollapseLocalKeyMonitor {
             NSEvent.removeMonitor(monitor)

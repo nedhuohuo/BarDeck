@@ -34,17 +34,17 @@ final class IconCaptureService {
     private let permissionService: PermissionService
     private(set) var cache: [String: CapturedMenuBarIcon] = [:]
     private var inFlightCaptureTask: Task<[String: CapturedMenuBarIcon]?, Never>?
+    private var inFlightTaskToken: UInt64 = 0
     private var captureGeneration: UInt64 = 0
 
     init(permissionService: PermissionService) {
         self.permissionService = permissionService
     }
 
-    /// 取消任何在途抓图任务（收起悬浮条、关闭设置窗或新扫描前调用）
+    /// 取消任何在途抓图任务（不提前清空句柄，统一由运行中任务在光标复原完成后自行清零，防新抓图抢跑踩光标）
     func cancelInFlightCapture() {
         captureGeneration &+= 1
         inFlightCaptureTask?.cancel()
-        inFlightCaptureTask = nil
     }
 
     /// 收起二级悬浮条或退出时取消在途抓图并立即释放全部内存图像引用
@@ -58,12 +58,11 @@ final class IconCaptureService {
         _ items: [ScannedMenuBarItem],
         geometry: ScreenMenuBarGeometry
     ) async -> [String: CapturedMenuBarIcon]? {
-        // 先取消并等待旧在途抓图完成光标复原，杜绝两次抓图互相踩踏光标
-        if let previousTask = inFlightCaptureTask {
+        // 循环取消并等待全部前序在途抓图完成光标复原，杜绝并发抓图互相踩踏光标
+        while let previousTask = inFlightCaptureTask {
             captureGeneration &+= 1
             previousTask.cancel()
             _ = await previousTask.value
-            inFlightCaptureTask = nil
         }
 
         guard !Task.isCancelled else {
@@ -80,9 +79,16 @@ final class IconCaptureService {
 
         captureGeneration &+= 1
         let myGeneration = captureGeneration
+        inFlightTaskToken &+= 1
+        let myToken = inFlightTaskToken
 
         let task = Task<[String: CapturedMenuBarIcon]?, Never> { @MainActor [weak self] in
             guard let self else { return nil }
+            defer {
+                if self.inFlightTaskToken == myToken {
+                    self.inFlightCaptureTask = nil
+                }
+            }
             return await self.performSingleFlightCapture(
                 items: items,
                 geometry: geometry,
@@ -90,11 +96,7 @@ final class IconCaptureService {
             )
         }
         inFlightCaptureTask = task
-        let result = await task.value
-        if captureGeneration == myGeneration {
-            inFlightCaptureTask = nil
-        }
-        return result
+        return await task.value
     }
 
     private func performSingleFlightCapture(
@@ -124,6 +126,13 @@ final class IconCaptureService {
             }
             shareableWindows = windowMap
         } catch {
+            let nsError = error as NSError
+            NSLog(
+                "BarDeck SCShareableContent failed: domain=%@ code=%ld desc=%@",
+                nsError.domain,
+                nsError.code,
+                nsError.localizedDescription
+            )
             if Self.isPermissionError(error) {
                 onPermissionDenied?()
             }
@@ -313,6 +322,14 @@ final class IconCaptureService {
                 isPermissionDeniedError: false
             )
         } catch {
+            let nsError = error as NSError
+            NSLog(
+                "BarDeck SCScreenshotManager captureImage failed (item=%@): domain=%@ code=%ld desc=%@",
+                itemKey,
+                nsError.domain,
+                nsError.code,
+                nsError.localizedDescription
+            )
             return SingleFrameCaptureOutcome(
                 icon: CapturedMenuBarIcon(
                     itemKey: itemKey,

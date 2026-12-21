@@ -454,4 +454,40 @@ final class SectionReconcilerTests: XCTestCase {
         )
         XCTAssertEqual(result, .failure(.visibleSectionIsPhysicallyManaged))
     }
+
+    func testControlCenterProxiedThirdPartyBundleIsNeverHijackedOrLocked() {
+        let normalized = SectionReconciler.normalize(rawItems: [
+            RawScannedMenuBarItem(
+                windowID: 601,
+                ownerPID: 901,
+                ownerName: "Control Center",
+                bundleIdentifier: "com.thirdparty.tool",
+                cgWindowName: "Item-1",
+                axTitle: nil,
+                axIdentifier: "mainTray",
+                appDisplayName: "ThirdPartyTool",
+                bounds: CGRect(x: 420, y: 0, width: 28, height: 24)
+            ),
+            RawScannedMenuBarItem(
+                windowID: 602,
+                ownerPID: 902,
+                ownerName: "Control Center",
+                bundleIdentifier: "com.thirdparty.battery",
+                cgWindowName: "Battery",
+                axTitle: nil,
+                axIdentifier: "batteryStatus",
+                appDisplayName: "BatteryHelper",
+                bounds: CGRect(x: 460, y: 0, width: 30, height: 24)
+            )
+        ])
+
+        XCTAssertEqual(normalized.count, 2)
+        XCTAssertEqual(normalized[0].itemKey, "com.thirdparty.tool::id::mainTray")
+        XCTAssertFalse(normalized[0].itemKey.hasPrefix("system.cc."))
+        XCTAssertFalse(normalized[0].isSystemLocked)
+
+        XCTAssertEqual(normalized[1].itemKey, "com.thirdparty.battery::id::batteryStatus")
+        XCTAssertFalse(normalized[1].itemKey.hasPrefix("system.cc."))
+        XCTAssertFalse(normalized[1].isSystemLocked)
+    }
 }
