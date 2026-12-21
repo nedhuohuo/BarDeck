@@ -53,12 +53,14 @@ final class IconCaptureService {
         cache.removeAll()
     }
 
-    /// 单飞并发单帧抓取指定状态栏图标集合；被取消时返回 `nil` 且绝不回写缓存。
-    /// `allowCursorReveal`: 仅首次呼出与手动刷新为 `true`，1.5s 周期刷新传 `false`，杜绝悬浮条打开期间反复瞬移光标（AC-16）。
+    /// 单飞并发单帧抓取指定状态栏图标集合中的在屏项；被取消时返回 `nil` 且绝不回写缓存。
+    /// - 严格跳过已推至所有物理屏幕之外的离屏窗口，彻底消除无意义的 `-3811` 报错刷屏。
+    /// - `allowCursorReveal`: 仅在屏预抓或手动刷新时为 `true`。
     func captureSecondaryItems(
         _ items: [ScannedMenuBarItem],
         geometry: ScreenMenuBarGeometry,
-        allowCursorReveal: Bool = true
+        allowCursorReveal: Bool = true,
+        batchTimeoutMs: Int = 900
     ) async -> [String: CapturedMenuBarIcon]? {
         // 循环取消并等待全部前序在途抓图完成光标复原，杜绝并发抓图互相踩踏光标
         while let previousTask = inFlightCaptureTask {
@@ -70,12 +72,14 @@ final class IconCaptureService {
         guard !Task.isCancelled else {
             return nil
         }
-        guard !items.isEmpty else {
+        guard permissionService.isScreenRecordingGranted() else {
             cache.removeAll()
             return [:]
         }
-        guard permissionService.isScreenRecordingGranted() else {
-            cache.removeAll()
+
+        let leftmostDisplayMinX = NSScreen.screens.map { Double($0.frame.minX) }.min() ?? 0.0
+        let onScreenItems = items.filter { Double($0.bounds.maxX) > leftmostDisplayMinX }
+        guard !onScreenItems.isEmpty else {
             return [:]
         }
 
@@ -92,21 +96,46 @@ final class IconCaptureService {
                 }
             }
             return await self.performSingleFlightCapture(
-                items: items,
+                items: onScreenItems,
                 geometry: geometry,
                 generation: myGeneration,
-                allowCursorReveal: allowCursorReveal
+                allowCursorReveal: allowCursorReveal,
+                batchTimeoutMs: batchTimeoutMs
             )
         }
         inFlightCaptureTask = task
         return await task.value
     }
 
+    /// 方案 A 纯内存缓存合并：
+    /// - 仅写入 `state == .valid && image != nil` 的有效新帧，绝不用 `.blankFallback` 覆盖既有有效帧；
+    /// - 仅保留 `retainingKeys` 集合内的在线/已知项，防止卸载或离线项长期占内存。
+    @discardableResult
+    func mergeValidCapturedIcons(
+        _ newResults: [String: CapturedMenuBarIcon],
+        retainingKeys validKeys: Set<String>
+    ) -> [String: CapturedMenuBarIcon] {
+        var merged: [String: CapturedMenuBarIcon] = [:]
+        for (key, existing) in cache where validKeys.contains(key) {
+            if existing.state == .valid, existing.image != nil {
+                merged[key] = existing
+            }
+        }
+        for (key, incoming) in newResults where validKeys.contains(key) {
+            if incoming.state == .valid, incoming.image != nil {
+                merged[key] = incoming
+            }
+        }
+        cache = merged
+        return merged
+    }
+
     private func performSingleFlightCapture(
         items: [ScannedMenuBarItem],
         geometry: ScreenMenuBarGeometry,
         generation: UInt64,
-        allowCursorReveal: Bool
+        allowCursorReveal: Bool,
+        batchTimeoutMs: Int
     ) async -> [String: CapturedMenuBarIcon]? {
         guard !Task.isCancelled, generation == captureGeneration else {
             return nil
@@ -148,9 +177,7 @@ final class IconCaptureService {
             guard !Task.isCancelled, generation == captureGeneration else {
                 return nil
             }
-            let failedMap = buildFallbackResults(for: items, state: .failed)
-            cache = failedMap
-            return failedMap
+            return [:]
         }
 
         guard !Task.isCancelled, generation == captureGeneration else {
@@ -160,7 +187,8 @@ final class IconCaptureService {
         let scale = max(1.0, geometry.backingScaleFactor)
         var capturedResults: [String: CapturedMenuBarIcon] = [:]
         var hitPermissionError = false
-        let batchDeadline = Date().addingTimeInterval(Double(Self.batchTimeoutNs) / 1_000_000_000.0)
+        let effectiveTimeoutSeconds = Double(max(100, batchTimeoutMs)) / 1000.0
+        let batchDeadline = Date().addingTimeInterval(effectiveTimeoutSeconds)
 
         await withTaskGroup(of: SingleFrameCaptureOutcome.self) { group in
             for item in items {
@@ -185,7 +213,9 @@ final class IconCaptureService {
                 if outcome.isPermissionDeniedError {
                     hitPermissionError = true
                 }
-                capturedResults[outcome.icon.itemKey] = outcome.icon
+                if outcome.icon.state == .valid, outcome.icon.image != nil {
+                    capturedResults[outcome.icon.itemKey] = outcome.icon
+                }
                 if Task.isCancelled || Date() >= batchDeadline {
                     group.cancelAll()
                     break
@@ -197,41 +227,11 @@ final class IconCaptureService {
             onPermissionDenied?()
         }
 
-        // 严格防回写：若期间已被取消、收起悬浮条或开启了新一轮抓图，丢弃迟到结果
         guard !Task.isCancelled, generation == captureGeneration else {
             return nil
         }
 
-        // 未完成项补齐为 blankFallback 避免 UI 遗漏
-        for item in items where capturedResults[item.itemKey] == nil {
-            capturedResults[item.itemKey] = CapturedMenuBarIcon(
-                itemKey: item.itemKey,
-                image: nil,
-                logicalWidth: Double(item.bounds.width),
-                logicalHeight: Double(item.bounds.height),
-                state: .blankFallback
-            )
-        }
-
-        cache = capturedResults
         return capturedResults
-    }
-
-    private func buildFallbackResults(
-        for items: [ScannedMenuBarItem],
-        state: IconCaptureState
-    ) -> [String: CapturedMenuBarIcon] {
-        var results: [String: CapturedMenuBarIcon] = [:]
-        for item in items {
-            results[item.itemKey] = CapturedMenuBarIcon(
-                itemKey: item.itemKey,
-                image: nil,
-                logicalWidth: Double(item.bounds.width),
-                logicalHeight: Double(item.bounds.height),
-                state: state
-            )
-        }
-        return results
     }
 
     /// 单帧超时保护封装（避免单个窗口抓图挂起拖垮整批）

@@ -590,4 +590,182 @@ final class SectionReconcilerTests: XCTestCase {
         XCTAssertTrue(persistedKeys.contains("com.valid.offline::slot::0"))
         XCTAssertTrue(persistedKeys.contains("com.raycast.macos::id::tray"))
     }
+
+    func testExtractThirdPartyBundleIDMatchesSpecAndRejectsControlCenterAndBarDeck() {
+        let validBundles = [
+            "com.alibaba.DingTalkMac",
+            "com.tencent.xinWeChat",
+            "com.coolmac.app",
+            "com.superlogical.rex",
+            "com.google.Chrome",
+            "com.stablyai.orca.menu-bar",
+            "io.github.clash-verge-rev.clash-verge-rev",
+            "com.apple.Passwords.MenuBarExtra",
+            "com.apple.TextInputMenuAgent"
+        ]
+        for candidate in validBundles {
+            XCTAssertEqual(
+                SectionReconciler.extractThirdPartyBundleID(fromCGWindowName: candidate),
+                candidate,
+                "Expected \(candidate) to be extracted as third-party bundle ID"
+            )
+        }
+
+        let rejectedNames: [String?] = [
+            nil,
+            "",
+            "Clock",
+            "BentoBox-0",
+            "WiFi",
+            "Battery",
+            "Sound",
+            "Item-0",
+            "statusitem",
+            "com.apple.controlcenter",
+            "COM.APPLE.CONTROLCENTER",
+            "com.bardeck.app",
+            "com.bardeck.statusitem.trigger",
+            "com.bardeck.statusitem.curtain.2",
+            "com.bad space.app",
+            "123.numeric.start",
+            "com..emptysegment"
+        ]
+        for rejected in rejectedNames {
+            XCTAssertNil(
+                SectionReconciler.extractThirdPartyBundleID(fromCGWindowName: rejected),
+                "Expected \(String(describing: rejected)) to be rejected"
+            )
+        }
+    }
+
+    func testControlCenterThirdPartyBundleCGWindowNameNormalizesToSlotAndPreservesAXTitle() {
+        let normalized = SectionReconciler.normalize(rawItems: [
+            RawScannedMenuBarItem(
+                windowID: 801,
+                ownerPID: 100,
+                ownerName: "Control Center",
+                bundleIdentifier: nil,
+                cgWindowName: "com.alibaba.DingTalkMac",
+                axTitle: "钉钉 22",
+                axIdentifier: nil,
+                appDisplayName: "钉钉",
+                bounds: CGRect(x: 400, y: 0, width: 42, height: 24)
+            ),
+            RawScannedMenuBarItem(
+                windowID: 802,
+                ownerPID: 100,
+                ownerName: "Control Center",
+                bundleIdentifier: nil,
+                cgWindowName: "io.github.clash-verge-rev.clash-verge-rev",
+                axTitle: nil,
+                axIdentifier: nil,
+                appDisplayName: nil,
+                bounds: CGRect(x: 450, y: 0, width: 32, height: 24)
+            ),
+            RawScannedMenuBarItem(
+                windowID: 803,
+                ownerPID: 100,
+                ownerName: "Control Center",
+                bundleIdentifier: nil,
+                cgWindowName: "Clock",
+                axTitle: nil,
+                axIdentifier: nil,
+                appDisplayName: nil,
+                bounds: CGRect(x: 1400, y: 0, width: 88, height: 24)
+            ),
+            RawScannedMenuBarItem(
+                windowID: 804,
+                ownerPID: 100,
+                ownerName: "Control Center",
+                bundleIdentifier: nil,
+                cgWindowName: "BentoBox-0",
+                axTitle: nil,
+                axIdentifier: nil,
+                appDisplayName: nil,
+                bounds: CGRect(x: 1350, y: 0, width: 36, height: 24)
+            )
+        ])
+
+        XCTAssertEqual(normalized.count, 4)
+
+        XCTAssertEqual(normalized[0].itemKey, "com.alibaba.DingTalkMac::slot::0")
+        XCTAssertEqual(normalized[0].bundleIdentifier, "com.alibaba.DingTalkMac")
+        XCTAssertEqual(normalized[0].axTitle, "钉钉 22")
+        XCTAssertFalse(normalized[0].isSystemLocked)
+
+        XCTAssertEqual(normalized[1].itemKey, "io.github.clash-verge-rev.clash-verge-rev::slot::0")
+        XCTAssertEqual(normalized[1].bundleIdentifier, "io.github.clash-verge-rev.clash-verge-rev")
+        XCTAssertFalse(normalized[1].isSystemLocked)
+
+        // Control Center 原生模块仍为 system.cc.* 且系统锁定
+        XCTAssertEqual(normalized[2].itemKey, "system.cc.BentoBox-0")
+        XCTAssertTrue(normalized[2].isSystemLocked)
+        XCTAssertEqual(normalized[3].itemKey, "system.cc.Clock")
+        XCTAssertTrue(normalized[3].isSystemLocked)
+    }
+
+    func testReconcileMigratesAndDeduplicatesLegacySystemCCBundleKeys() {
+        let scanned = SectionReconciler.normalize(rawItems: [
+            RawScannedMenuBarItem(
+                windowID: 810,
+                ownerPID: 100,
+                ownerName: "Control Center",
+                bundleIdentifier: nil,
+                cgWindowName: "com.alibaba.DingTalkMac",
+                axTitle: "22",
+                axIdentifier: nil,
+                appDisplayName: "钉钉",
+                bounds: CGRect(x: 400, y: 0, width: 42, height: 24)
+            ),
+            RawScannedMenuBarItem(
+                windowID: 811,
+                ownerPID: 100,
+                ownerName: "Control Center",
+                bundleIdentifier: nil,
+                cgWindowName: "com.tencent.xinWeChat",
+                axTitle: "44",
+                axIdentifier: nil,
+                appDisplayName: "微信",
+                bounds: CGRect(x: 460, y: 0, width: 46, height: 24)
+            )
+        ])
+
+        let legacyPersisted: [MenuBarItemConfig] = [
+            // 目标不存在：应迁移为 com.alibaba.DingTalkMac::slot::0 并保留 .hidden 分区
+            MenuBarItemConfig(
+                itemKey: "system.cc.com.alibaba.DingTalkMac",
+                appName: "com.alibaba.DingTalkMac",
+                section: .hidden,
+                orderIndex: 0
+            ),
+            // 目标已存在：应直接丢弃旧的 system.cc.com.tencent.xinWeChat，保留新条目的 .secondary
+            MenuBarItemConfig(
+                itemKey: "system.cc.com.tencent.xinWeChat",
+                appName: "com.tencent.xinWeChat",
+                section: .hidden,
+                orderIndex: 1
+            ),
+            MenuBarItemConfig(
+                itemKey: "com.tencent.xinWeChat::slot::0",
+                appName: "微信",
+                section: .secondary,
+                orderIndex: 0
+            )
+        ]
+
+        let reconciled = SectionReconciler.reconcile(
+            scanned: scanned,
+            persisted: legacyPersisted,
+            triggerMinX: 1100.0,
+            ownWindowIDs: []
+        )
+
+        XCTAssertEqual(reconciled.hiddenItems.map(\.itemKey), ["com.alibaba.DingTalkMac::slot::0"])
+        XCTAssertEqual(reconciled.secondaryItems.map(\.itemKey), ["com.tencent.xinWeChat::slot::0"])
+
+        let savedKeys = reconciled.updatedPersistedConfigs.map(\.itemKey)
+        XCTAssertFalse(savedKeys.contains("system.cc.com.alibaba.DingTalkMac"))
+        XCTAssertFalse(savedKeys.contains("system.cc.com.tencent.xinWeChat"))
+        XCTAssertEqual(savedKeys.filter { $0 == "com.tencent.xinWeChat::slot::0" }.count, 1)
+    }
 }

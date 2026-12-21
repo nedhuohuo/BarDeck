@@ -36,6 +36,57 @@ public enum SectionReconciler {
     /// 物理分隔边界容差（单位 pt）
     public static let boundaryTolerance: Double = 2.0
 
+    /// 唯一真相源：从 Control Center 代理窗口的 `cgWindowName` 提取第三方应用 Bundle ID。
+    /// 规则：trim 后非空、含至少一个 `.`、仅由 `[A-Za-z0-9._-]` 构成、按 `.` 切分不少于 2 段且每段非空、首段以 ASCII 字母开头，
+    /// 并严格排除 `com.apple.controlcenter`、`ownBundleID` 及任何 `com.bardeck.*`。
+    public static func extractThirdPartyBundleID(
+        fromCGWindowName cgWindowName: String?,
+        ownBundleID: String = "com.bardeck.app"
+    ) -> String? {
+        guard let raw = cgWindowName?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              raw.contains(".") else {
+            return nil
+        }
+
+        for scalar in raw.unicodeScalars {
+            let v = scalar.value
+            let isLetter = (v >= 65 && v <= 90) || (v >= 97 && v <= 122)
+            let isDigit = (v >= 48 && v <= 57)
+            let isAllowedPunct = (v == 46 || v == 95 || v == 45) // '.' '_' '-'
+            if !(isLetter || isDigit || isAllowedPunct) {
+                return nil
+            }
+        }
+
+        let segments = raw.split(separator: ".", omittingEmptySubsequences: false)
+        guard segments.count >= 2 else {
+            return nil
+        }
+        for segment in segments where segment.isEmpty {
+            return nil
+        }
+
+        guard let firstScalar = segments[0].unicodeScalars.first else {
+            return nil
+        }
+        let firstVal = firstScalar.value
+        let startsWithASCIILetter = (firstVal >= 65 && firstVal <= 90) || (firstVal >= 97 && firstVal <= 122)
+        guard startsWithASCIILetter else {
+            return nil
+        }
+
+        let lower = raw.lowercased()
+        if lower == controlCenterBundleIdentifier || lower.contains("com.bardeck.") {
+            return nil
+        }
+        let lowerOwn = ownBundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !lowerOwn.isEmpty && lower == lowerOwn {
+            return nil
+        }
+        return raw
+    }
+
     private static func isGenericWindowName(_ trimmedName: String) -> Bool {
         let lower = trimmedName.lowercased()
         if lower == "statusitem" {
@@ -141,16 +192,32 @@ public enum SectionReconciler {
 
         for raw in sortedRaw {
             let trimmedWindowName = raw.cgWindowName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let isCCOwned = isControlCenterOwned(ownerName: raw.ownerName, bundleIdentifier: raw.bundleIdentifier)
+            let trimmedRawBundle = raw.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+            // 当 AX 未给出 bundleID 且窗口由 Control Center 代理托管时，尝试从 cgWindowName 直接还原第三方 Bundle ID
+            let inferredBundleID: String?
+            if (trimmedRawBundle == nil || trimmedRawBundle?.isEmpty == true)
+                && controlCenterOwnerNames.contains(raw.ownerName) {
+                inferredBundleID = extractThirdPartyBundleID(fromCGWindowName: raw.cgWindowName)
+            } else {
+                inferredBundleID = nil
+            }
+            let effectiveBundleID: String? = (trimmedRawBundle?.isEmpty == false) ? trimmedRawBundle : inferredBundleID
+
+            let isThirdPartyBundleID = effectiveBundleID.map {
+                $0.lowercased() != controlCenterBundleIdentifier
+            } ?? false
+            let isCCOwned = isControlCenterOwned(ownerName: raw.ownerName, bundleIdentifier: effectiveBundleID)
             // 仅 Control Center 原生模块允许归入 system.cc.*；排除 Item-<数字> / statusitem 泛用名及任何第三方 bundleID
             let isControlCenterNative = isCCOwned
+                && !isThirdPartyBundleID
                 && !trimmedWindowName.isEmpty
                 && !isGenericWindowName(trimmedWindowName)
 
             let locked = isSystemLockedItem(
                 cgWindowName: raw.cgWindowName,
                 ownerName: raw.ownerName,
-                bundleIdentifier: raw.bundleIdentifier
+                bundleIdentifier: effectiveBundleID
             )
 
             let itemKey: String
@@ -166,8 +233,7 @@ public enum SectionReconciler {
                 }
                 displayName = controlCenterDisplayName(for: trimmedWindowName)
                 isNameFallback = false
-            } else if let bundleID = raw.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
-                      !bundleID.isEmpty {
+            } else if let bundleID = effectiveBundleID, !bundleID.isEmpty {
                 let trimmedAXID = raw.axIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 if isStableAXIdentifier(trimmedAXID) {
                     let candidateKey = "\(bundleID)::id::\(trimmedAXID)"
@@ -186,7 +252,7 @@ public enum SectionReconciler {
                 let preferredName = raw.appDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 if !preferredName.isEmpty {
                     displayName = preferredName
-                } else if !raw.ownerName.isEmpty && raw.ownerName != "ControlCenter" {
+                } else if !raw.ownerName.isEmpty && !controlCenterOwnerNames.contains(raw.ownerName) {
                     displayName = raw.ownerName
                 } else {
                     displayName = bundleID
@@ -207,8 +273,9 @@ public enum SectionReconciler {
                     windowID: raw.windowID,
                     ownerPID: raw.ownerPID,
                     ownerName: raw.ownerName,
-                    bundleIdentifier: raw.bundleIdentifier,
+                    bundleIdentifier: effectiveBundleID,
                     cgWindowName: raw.cgWindowName,
+                    axTitle: raw.axTitle,
                     appName: displayName,
                     isNameFallback: isNameFallback,
                     isSystemLocked: locked,
@@ -244,8 +311,9 @@ public enum SectionReconciler {
             )
         }
 
-        // 清洗历史脏配置（如旧版遗留的 system.cc.com.bardeck.app / statusitem.trigger / curtain*）
-        let cleanedPersisted = persisted.filter { !isDirtyBarDeckConfigKey($0.itemKey, ownBundleID: ownBundleID) }
+        // 清洗历史脏配置（com.bardeck.*）并对旧版 `system.cc.<bundleID>` 做一次性迁移或去重
+        let withoutBarDeck = persisted.filter { !isDirtyBarDeckConfigKey($0.itemKey, ownBundleID: ownBundleID) }
+        let cleanedPersisted = migrateLegacyControlCenterBundleConfigs(withoutBarDeck, ownBundleID: ownBundleID)
 
         var persistedByKey: [String: MenuBarItemConfig] = [:]
         for config in cleanedPersisted {
@@ -463,6 +531,54 @@ public enum SectionReconciler {
             return true
         }
         return false
+    }
+
+    /// 将历史遗留的 `system.cc.<thirdPartyBundleID>` 一次性迁移为 `<thirdPartyBundleID>::slot::0`；
+    /// 若目标 key 已存在于 persisted 中则直接去重丢弃旧条目，保留用户原始分区与排序。
+    private static func migrateLegacyControlCenterBundleConfigs(
+        _ configs: [MenuBarItemConfig],
+        ownBundleID: String
+    ) -> [MenuBarItemConfig] {
+        let legacyPrefix = "system.cc."
+        var existingNonLegacyKeys = Set(
+            configs.compactMap { config -> String? in
+                guard config.itemKey.hasPrefix(legacyPrefix) else { return config.itemKey }
+                let suffix = String(config.itemKey.dropFirst(legacyPrefix.count))
+                return extractThirdPartyBundleID(fromCGWindowName: suffix, ownBundleID: ownBundleID) == nil
+                    ? config.itemKey
+                    : nil
+            }
+        )
+
+        var migrated: [MenuBarItemConfig] = []
+        migrated.reserveCapacity(configs.count)
+
+        for config in configs {
+            if config.itemKey.hasPrefix(legacyPrefix) {
+                let suffix = String(config.itemKey.dropFirst(legacyPrefix.count))
+                if let bundleID = extractThirdPartyBundleID(fromCGWindowName: suffix, ownBundleID: ownBundleID) {
+                    let targetKey = "\(bundleID)::slot::0"
+                    if existingNonLegacyKeys.contains(targetKey) {
+                        // 目标 key 已存在，丢弃重复的历史 system.cc.<bundleID> 条目
+                        continue
+                    }
+                    existingNonLegacyKeys.insert(targetKey)
+                    migrated.append(
+                        MenuBarItemConfig(
+                            itemKey: targetKey,
+                            appName: config.appName,
+                            isNameFallback: config.isNameFallback,
+                            section: config.section,
+                            orderIndex: config.orderIndex,
+                            isSystemLocked: false
+                        )
+                    )
+                    continue
+                }
+            }
+            migrated.append(config)
+        }
+        return migrated
     }
 
     /// 识别持久化历史配置中的 BarDeck 自身脏条目（用于升级自动清洗）

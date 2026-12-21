@@ -39,7 +39,8 @@ final class BarLayoutCalculatorTests: XCTestCase {
         XCTAssertEqual(layout.panelFrame.maxY, 939.0, accuracy: 0.5)
     }
 
-    func testFourteenItemsWrapWithinThreeRowsWithoutScroll() {
+    func testToolsAreaWidthAccommodatesRefreshButtonAndFourteenItemsWrapWithinThreeRows() {
+        XCTAssertEqual(BarLayoutCalculator.toolsAreaWidth, 160.0, accuracy: 0.1)
         let widths = Array(repeating: 24.0, count: 14) // 每槽 36pt
         let layout = BarLayoutCalculator.calculate(
             screenFrame: mbp14Frame,

@@ -73,15 +73,70 @@ final class MenuBarScanner {
         }.value
 
         var iconsByKey: [String: NSImage] = [:]
+        var enrichedItems: [ScannedMenuBarItem] = []
+        enrichedItems.reserveCapacity(payload.items.count)
+
+        let runningApps = NSWorkspace.shared.runningApplications
         for item in payload.items {
-            if let bundleID = item.bundleIdentifier,
-               let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
-                iconsByKey[item.itemKey] = NSWorkspace.shared.icon(forFile: url.path)
+            guard let bundleID = item.bundleIdentifier, !bundleID.isEmpty else {
+                enrichedItems.append(item)
+                continue
+            }
+
+            var resolvedIcon: NSImage?
+            var resolvedLocalizedName: String?
+
+            if let running = runningApps.first(where: { $0.bundleIdentifier == bundleID }) {
+                resolvedIcon = running.icon
+                if let name = running.localizedName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+                    resolvedLocalizedName = name
+                }
+            }
+
+            if resolvedIcon == nil || resolvedLocalizedName == nil,
+               let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+                if resolvedIcon == nil {
+                    resolvedIcon = NSWorkspace.shared.icon(forFile: appURL.path)
+                }
+                if resolvedLocalizedName == nil {
+                    let rawDisplay = FileManager.default.displayName(atPath: appURL.path)
+                    let stripped = rawDisplay.hasSuffix(".app")
+                        ? String(rawDisplay.dropLast(4))
+                        : rawDisplay
+                    let trimmed = stripped.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty {
+                        resolvedLocalizedName = trimmed
+                    }
+                }
+            }
+
+            if let icon = resolvedIcon {
+                iconsByKey[item.itemKey] = icon
+            }
+
+            if item.appName == bundleID, let localizedName = resolvedLocalizedName {
+                enrichedItems.append(
+                    ScannedMenuBarItem(
+                        itemKey: item.itemKey,
+                        windowID: item.windowID,
+                        ownerPID: item.ownerPID,
+                        ownerName: item.ownerName,
+                        bundleIdentifier: item.bundleIdentifier,
+                        cgWindowName: item.cgWindowName,
+                        axTitle: item.axTitle,
+                        appName: localizedName,
+                        isNameFallback: item.isNameFallback,
+                        isSystemLocked: item.isSystemLocked,
+                        bounds: item.bounds
+                    )
+                )
+            } else {
+                enrichedItems.append(item)
             }
         }
 
         return MenuBarScanOutput(
-            items: payload.items,
+            items: enrichedItems,
             axElementsByKey: payload.axElementsByKey,
             appIconsByKey: iconsByKey
         )
@@ -162,17 +217,32 @@ final class MenuBarScanner {
         ownBundleID: String,
         ownPID: Int32
     ) -> DetachedScanPayload {
-        guard let infoList = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] else {
-            return DetachedScanPayload(items: [], axElementsByKey: [:])
-        }
-
+        // 先采集 AX 项，再紧接着采 CGWindowList，缩短两次采样间的时间差
         let axRecords = accessibilityTrusted
             ? collectAXExtraMenuBarItems(workspaceApps: workspaceApps)
             : []
 
+        guard !Task.isCancelled else {
+            return DetachedScanPayload(items: [], axElementsByKey: [:])
+        }
+
+        guard let infoList = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] else {
+            return DetachedScanPayload(items: [], axElementsByKey: [:])
+        }
+
         var rawItems: [RawScannedMenuBarItem] = []
         var axElementByWindowID: [UInt32: AXUIElement] = [:]
         let lowerOwnBundleID = ownBundleID.lowercased()
+        let workspaceNameByBundle: [String: String] = Dictionary(
+            workspaceApps.compactMap { app -> (String, String)? in
+                guard let bundle = app.bundleIdentifier, !bundle.isEmpty,
+                      let name = app.localizedName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else {
+                    return nil
+                }
+                return (bundle, name)
+            },
+            uniquingKeysWith: { first, _ in first }
+        )
 
         for entry in infoList {
             guard let layer = entry[kCGWindowLayer as String] as? Int, layer == 25 else {
@@ -218,7 +288,7 @@ final class MenuBarScanner {
                 continue
             }
 
-            // 严逻辑 #4：仅通过 AXExtrasMenuBar 唯一几何匹配归属，不做 AX 未命中按 ownerPID 猜归属
+            // 严逻辑 #4：仅通过 AXExtrasMenuBar 中心对齐唯一匹配，或由 Control Center cgWindowName 还原第三方 Bundle ID
             let matchedAX = findUniqueAXMatch(for: bounds, in: axRecords)
             if let matchedBundle = matchedAX?.bundleIdentifier,
                matchedBundle.lowercased() == lowerOwnBundleID || matchedBundle.lowercased().contains("com.bardeck.") {
@@ -229,16 +299,29 @@ final class MenuBarScanner {
                 axElementByWindowID[wid] = axElement
             }
 
+            var resolvedBundleID = matchedAX?.bundleIdentifier
+            var resolvedDisplayName = matchedAX?.appDisplayName
+            let isCCOwner = (ownerName == "Control Center" || ownerName == "ControlCenter")
+            if matchedAX == nil && isCCOwner {
+                if let extractedBundle = SectionReconciler.extractThirdPartyBundleID(
+                    fromCGWindowName: cgWindowName,
+                    ownBundleID: ownBundleID
+                ) {
+                    resolvedBundleID = extractedBundle
+                    resolvedDisplayName = workspaceNameByBundle[extractedBundle]
+                }
+            }
+
             rawItems.append(
                 RawScannedMenuBarItem(
                     windowID: wid,
                     ownerPID: matchedAX?.pid ?? ownerPID,
                     ownerName: ownerName,
-                    bundleIdentifier: matchedAX?.bundleIdentifier,
+                    bundleIdentifier: resolvedBundleID,
                     cgWindowName: cgWindowName,
                     axTitle: matchedAX?.axTitle,
                     axIdentifier: matchedAX?.axIdentifier,
-                    appDisplayName: matchedAX?.appDisplayName,
+                    appDisplayName: resolvedDisplayName,
                     bounds: bounds
                 )
             )
@@ -395,13 +478,18 @@ final class MenuBarScanner {
         return name.isEmpty ? nil : name
     }
 
+    /// 基于实测中心对齐规则的 AX 唯一匹配（兼容 Rex/Chrome 等带对称内边距 Δx=+7, Δw=-14 的状态栏项）
     private nonisolated static func findUniqueAXMatch(
         for bounds: CGRect,
         in records: [AXExtraItemRecord]
     ) -> AXExtraItemRecord? {
         let candidates = records.filter { record in
-            abs(Double(record.frame.minX - bounds.minX)) <= Self.axMatchTolerance
-                && abs(Double(record.frame.width - bounds.width)) <= Self.axMatchTolerance
+            let centerDelta = abs(Double(record.frame.midX - bounds.midX))
+            let axWidth = Double(record.frame.width)
+            let cgWidth = Double(bounds.width)
+            return centerDelta <= Self.axMatchTolerance
+                && axWidth >= cgWidth - 18.0
+                && axWidth <= cgWidth + 4.0
         }
         return candidates.count == 1 ? candidates[0] : nil
     }

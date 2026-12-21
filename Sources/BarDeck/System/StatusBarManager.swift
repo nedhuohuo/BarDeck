@@ -36,6 +36,8 @@ final class StatusBarManager: NSObject {
     var onOpenSettings: (() -> Void)?
     var onOpenPermissionsRecovery: (() -> Void)?
     var onQuitRequested: (() -> Void)?
+    /// 方案 A 在屏静默预抓钩子：在 `curtainItem.length == 1` 落位后、拉长推离第三方图标前执行一次在屏并发抓图
+    var onBeforeCurtainCollapse: (() async -> Void)?
 
     private var triggerItem: NSStatusItem?
     private var curtainItem: NSStatusItem?
@@ -380,13 +382,28 @@ final class StatusBarManager: NSObject {
         isCurtainSnapInFlight = true
 
         curtainSnapTask = Task { @MainActor [weak self] in
+            defer {
+                if let self, self.curtainItem === newCurtain {
+                    self.isCurtainSnapInFlight = false
+                }
+            }
             do {
                 try await Task.sleep(nanoseconds: 180_000_000)
             } catch {
                 return
             }
-            guard let self else { return }
-            self.isCurtainSnapInFlight = false
+            guard let self,
+                  !Task.isCancelled,
+                  self.curtainItem === newCurtain,
+                  self.curtainState == .collapsed,
+                  self.currentMode != .blockedOnboarding else {
+                return
+            }
+
+            // 此时幕布长度仍为 1pt，全部第三方图标均在主屏清晰可见，先静默预抓一帧入纯内存缓存
+            await self.onBeforeCurtainCollapse?()
+
+            // 预抓返回后再次复检 4 个守卫条件，确认期间未被退出、取消、切展开或重建幕布
             guard !Task.isCancelled,
                   self.curtainItem === newCurtain,
                   self.curtainState == .collapsed,
@@ -530,6 +547,10 @@ final class StatusBarManager: NSObject {
 
     @objc private func handleTriggerButtonAction(_ sender: NSStatusBarButton) {
         let currentEvent = NSApp.currentEvent
+        // 按住 ⌘ 准备原生拖拽触发图标时不误触发点击动作
+        if currentEvent?.modifierFlags.contains(.command) == true {
+            return
+        }
         let isRightClick = currentEvent?.type == .rightMouseUp
             || (currentEvent?.modifierFlags.contains(.control) == true)
 

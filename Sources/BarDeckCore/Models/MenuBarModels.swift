@@ -85,6 +85,7 @@ public struct ScannedMenuBarItem: Equatable, Hashable, Identifiable, Sendable {
     public let ownerName: String
     public let bundleIdentifier: String?
     public let cgWindowName: String?
+    public let axTitle: String?
     public let appName: String
     public let isNameFallback: Bool
     public let isSystemLocked: Bool
@@ -98,6 +99,7 @@ public struct ScannedMenuBarItem: Equatable, Hashable, Identifiable, Sendable {
         ownerName: String,
         bundleIdentifier: String?,
         cgWindowName: String?,
+        axTitle: String? = nil,
         appName: String,
         isNameFallback: Bool,
         isSystemLocked: Bool,
@@ -109,6 +111,7 @@ public struct ScannedMenuBarItem: Equatable, Hashable, Identifiable, Sendable {
         self.ownerName = ownerName
         self.bundleIdentifier = bundleIdentifier
         self.cgWindowName = cgWindowName
+        self.axTitle = axTitle
         self.appName = appName
         self.isNameFallback = isNameFallback
         self.isSystemLocked = isSystemLocked

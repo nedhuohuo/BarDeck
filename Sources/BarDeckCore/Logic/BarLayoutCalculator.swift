@@ -56,8 +56,8 @@ public enum BarLayoutCalculator {
     /// 最多展示 3 行时的图标区最大可视高度：3 × 30 + 2 × 6 = 102pt
     public static let maxIconAreaHeight: Double = 102.0
     public static let maxPanelWidthCap: Double = 560.0
-    /// 右侧固定工具区宽度（1px 分隔线 + 间距 +「原位展开」按钮 + 间距 + 28×28 设置按钮）
-    public static let toolsAreaWidth: Double = 126.0
+    /// 右侧固定工具区宽度（1px 分隔线 + 间距 +「原位展开」按钮 + 28×28 刷新按钮 + 28×28 设置按钮）
+    public static let toolsAreaWidth: Double = 160.0
     public static let emptyCapsuleHeight: Double = 44.0
     public static let emptyCapsulePreferredWidth: Double = 336.0
 

@@ -152,9 +152,11 @@ struct SecondaryBarView: View {
     let items: [SecondaryBarDisplayItem]
     let layout: SecondaryBarLayoutResult
     let backingScaleFactor: Double
+    let isRefreshingIcons: Bool
     @ObservedObject var navigationState: SecondaryBarNavigationState
     let onItemClick: (ScannedMenuBarItem, SecondaryClickKind) -> Void
     let onInPlaceExpand: () -> Void
+    let onRefreshIcons: () -> Void
     let onOpenSettings: () -> Void
     let onDismiss: () -> Void
 
@@ -316,6 +318,20 @@ struct SecondaryBarView: View {
             .accessibilityLabel("在顶部菜单栏原位展开隐藏图标")
             .accessibilityHint("无法直接弹出菜单时使用此兼容模式")
 
+            Button(action: onRefreshIcons) {
+                Image(systemName: "arrow.clockwise")
+                    .font(.system(size: 12, weight: .medium))
+                    .frame(width: 28, height: 28)
+                    .contentShape(RoundedRectangle(cornerRadius: 7))
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(ThemeTokens.textSecondary)
+            .opacity(isRefreshingIcons ? 0.45 : 1.0)
+            .disabled(isRefreshingIcons)
+            .help("短暂展开顶部菜单栏以刷新全部图标实时画面")
+            .accessibilityLabel("刷新图标实时画面")
+            .accessibilityHint("短暂展开顶部菜单栏重新抓取二级悬浮栏图标画面")
+
             Button(action: onOpenSettings) {
                 Image(systemName: "gearshape")
                     .font(.system(size: 12.5, weight: .medium))
@@ -360,16 +376,33 @@ private struct SecondaryIconSlotView: View {
     @State private var isHovered = false
     @State private var isPressed = false
 
-    private var isBlankFallback: Bool {
-        guard let capture = entry.capturedIcon else { return true }
-        return capture.state != .valid || capture.image == nil
+    private var hasValidCapture: Bool {
+        guard let capture = entry.capturedIcon else { return false }
+        return capture.state == .valid && capture.image != nil
+    }
+
+    /// 仅当实时截图与原生应用图标均缺失时才显示虚线兜底框
+    private var showsDashedPlaceholderBorder: Bool {
+        !hasValidCapture && entry.fallbackAppIcon == nil
+    }
+
+    private var baseTooltipLabel: String {
+        if let rawTitle = entry.item.axTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawTitle.isEmpty,
+           rawTitle != entry.item.appName {
+            return "\(entry.item.appName)（\(rawTitle)）"
+        }
+        return entry.item.appName
     }
 
     private var tooltipText: String {
-        if isBlankFallback {
-            return "\(entry.item.appName)（实时预览暂不可用，仍可点击）"
+        if hasValidCapture {
+            return baseTooltipLabel
         }
-        return entry.item.appName
+        if entry.fallbackAppIcon != nil {
+            return "\(baseTooltipLabel)（应用图标预览，点右侧刷新同步状态栏画面）"
+        }
+        return "\(baseTooltipLabel)（实时预览暂不可用，仍可点击）"
     }
 
     var body: some View {
@@ -377,7 +410,7 @@ private struct SecondaryIconSlotView: View {
             RoundedRectangle(cornerRadius: 7)
                 .fill(isHovered ? Color.primary.opacity(0.09) : Color.clear)
 
-            if isBlankFallback {
+            if showsDashedPlaceholderBorder {
                 RoundedRectangle(cornerRadius: 7)
                     .strokeBorder(
                         ThemeTokens.borderSeparator,
@@ -405,11 +438,13 @@ private struct SecondaryIconSlotView: View {
             )
         )
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(entry.item.appName)
+        .accessibilityLabel(baseTooltipLabel)
         .accessibilityHint(
-            isBlankFallback
-                ? "按 Return 触发应用菜单，图标预览暂不可用"
-                : "按 Return 触发应用菜单"
+            hasValidCapture
+                ? "按 Return 触发应用菜单"
+                : (entry.fallbackAppIcon != nil
+                    ? "按 Return 触发应用菜单，当前为应用图标预览"
+                    : "按 Return 触发应用菜单，图标预览暂不可用")
         )
         .accessibilityAddTraits(.isButton)
         .accessibilityAction {
