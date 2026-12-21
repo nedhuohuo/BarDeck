@@ -139,21 +139,27 @@ final class IconCaptureService {
         }
 
         let leftmostMinX = Self.leftmostDisplayMinX()
-        // 为每个 item 整理过滤掉离屏项后的有序候选列表
+        let primaryScreen = NSScreen.screens.first
+        let primaryMinX = Double(primaryScreen?.frame.minX ?? 0.0)
+        let primaryScale = Double(max(1.0, primaryScreen?.backingScaleFactor ?? 1.0))
+        let primaryIsWideNonNotch = (primaryScreen?.auxiliaryTopLeftArea == nil
+            && Double(primaryScreen?.frame.width ?? 0.0) >= 1200.0)
+
+        // 为每个 item 整理过滤掉离屏项后的有序候选列表；主屏兜底候选严格使用主屏真实 DPI 与主屏 minX 在屏判定
         var filteredCandidatesByKey: [String: [CaptureWindowCandidate]] = [:]
         for item in items {
             let externalCandidates = (candidatesByKey[item.itemKey] ?? [])
                 .filter { Double($0.bounds.maxX) > leftmostMinX }
             var combined = externalCandidates
-            if Double(item.bounds.maxX) > leftmostMinX,
+            if Double(item.bounds.maxX) > primaryMinX,
                !combined.contains(where: { $0.windowID == item.windowID }) {
                 combined.append(
                     CaptureWindowCandidate(
                         windowID: item.windowID,
                         bounds: item.bounds,
-                        backingScaleFactor: geometry.backingScaleFactor,
-                        isWideNonNotch: geometry.notchRangeX == nil,
-                        isActiveScreen: true
+                        backingScaleFactor: primaryScale,
+                        isWideNonNotch: primaryIsWideNonNotch,
+                        isActiveScreen: false
                     )
                 )
             }
@@ -236,7 +242,10 @@ final class IconCaptureService {
             if Self.isPermissionError(error) {
                 onPermissionDenied?()
             }
-            return Task.isCancelled ? nil : [:]
+            guard !Task.isCancelled, generation == captureGeneration else {
+                return nil
+            }
+            return [:]
         }
 
         guard !Task.isCancelled, generation == captureGeneration else {

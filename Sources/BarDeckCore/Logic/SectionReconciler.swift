@@ -416,15 +416,13 @@ public enum SectionReconciler {
         )
         updatedConfigs.append(contentsOf: mergedHidden)
 
-        // 严守模块 4 契约：临时 `unattributed::wid::*` 仅作当次会话展示，绝不跨重启写入 config.json；
-        // 所有已归属第三方 App 的离线配置完整保留。
-        let persistedWithoutEphemeral = updatedConfigs.filter { !isEphemeralUnattributedKey($0.itemKey) }
-
+        // 内存 `updatedPersistedConfigs` 保留当次会话在线的 `unattributed::wid::*` 以便设置页自由分组/调序；
+        // 写盘前须调用 `configsForDiskPersistence(_:)` 过滤临时 wid，仅跨重启持久化已归属应用配置。
         return ReconciledSections(
             visibleItems: sortedVisible,
             secondaryItems: sortedSecondary,
             hiddenItems: sortedHidden,
-            updatedPersistedConfigs: persistedWithoutEphemeral
+            updatedPersistedConfigs: updatedConfigs
         )
     }
 
@@ -598,6 +596,11 @@ public enum SectionReconciler {
     /// 判断是否为仅限当次会话有效的临时未归属窗口键（`unattributed::wid::*`，绝不跨重启持久化）
     public static func isEphemeralUnattributedKey(_ key: String) -> Bool {
         key.hasPrefix("unattributed::wid::")
+    }
+
+    /// 生成可安全落盘到 `config.json` 的持久化配置列表（剔除全部 `unattributed::wid::*` 临时项，完整保留已归属应用记忆）
+    public static func configsForDiskPersistence(_ configs: [MenuBarItemConfig]) -> [MenuBarItemConfig] {
+        configs.filter { !isEphemeralUnattributedKey($0.itemKey) }
     }
 
     /// 识别持久化历史配置中的 BarDeck 自身脏条目（用于升级自动清洗）

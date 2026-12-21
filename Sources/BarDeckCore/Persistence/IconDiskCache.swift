@@ -1,5 +1,6 @@
 import CoreGraphics
 import CryptoKit
+import Darwin
 import Foundation
 import ImageIO
 
@@ -43,14 +44,16 @@ public struct CachedIconPayload: @unchecked Sendable {
 }
 
 /// Owner 批准的本地 `(itemKey, 外观) → PNG` 持久化缓存：
-/// - 默认落盘于 `~/Library/Application Support/BarDeck/icon-cache/`（目录权限 `0o700`，文件权限 `0o600`）
-/// - 文件名采用 `sha256(itemKey)_<appearance>.png`，彻底避免路径穿越与非法字符
-/// - 撤销权限或重置全部配置时调用 `clearAll()` 彻底清空；正常退出保留供冷启动秒开
-public final class IconDiskCache: Sendable {
+/// - 全公开接口经 `NSLock` 串行保护，满足 `Sendable` 并发安全；
+/// - 文件名严格校验 `sha256(itemKey)_<appearance>.png`，拦截 `index.json` 篡改与路径穿越；
+/// - 使用 POSIX `open(O_CREAT | O_EXCL | O_WRONLY, 0o600)` + `rename` 实现无 `0o644` 竞态窗口的原子写入；
+/// - 撤销权限或重置配置时 `clearAll()` 逐文件独立容错清零，正常退出保留供冷启动秒开。
+public final class IconDiskCache: @unchecked Sendable {
     private static let indexFileName = "index.json"
     private static let pngUTI = "public.png" as CFString
 
     public let directoryURL: URL
+    private let lock = NSLock()
 
     public init(directoryURL: URL = IconDiskCache.defaultDirectoryURL()) {
         self.directoryURL = directoryURL
@@ -69,19 +72,22 @@ public final class IconDiskCache: Sendable {
         directoryURL.appendingPathComponent(Self.indexFileName, isDirectory: false)
     }
 
-    /// 读取指定外观（浅色/深色）下全部有效缓存图标；单条损坏文件跳过并记录日志，绝不崩溃
+    /// 读取指定外观（浅色/深色）下全部合法缓存图标；非法路径或损坏文件跳过并记日志，绝不越界读取
     public func loadAll(for appearance: IconAppearanceVariant) -> [String: CachedIconPayload] {
-        let index = readIndex()
+        lock.lock()
+        defer { lock.unlock() }
+
+        let (index, _) = readValidatedIndex()
         guard !index.isEmpty else {
             return [:]
         }
 
-        let prefix = "\(appearance.rawValue)|"
         var loaded: [String: CachedIconPayload] = [:]
-
-        for (compositeKey, entry) in index where compositeKey.hasPrefix(prefix) {
-            let itemKey = String(compositeKey.dropFirst(prefix.count))
-            guard !itemKey.isEmpty else { continue }
+        for (compositeKey, entry) in index {
+            guard let parsed = Self.parseCompositeKey(compositeKey),
+                  parsed.appearance == appearance else {
+                continue
+            }
 
             let fileURL = directoryURL.appendingPathComponent(entry.fileName, isDirectory: false)
             guard let data = try? Data(contentsOf: fileURL),
@@ -90,7 +96,7 @@ public final class IconDiskCache: Sendable {
                 continue
             }
 
-            loaded[itemKey] = CachedIconPayload(
+            loaded[parsed.itemKey] = CachedIconPayload(
                 image: image,
                 logicalWidth: entry.logicalWidth,
                 logicalHeight: entry.logicalHeight
@@ -100,26 +106,32 @@ public final class IconDiskCache: Sendable {
         return loaded
     }
 
-    /// 批量原子保存指定外观下的有效抓图 PNG 与索引，目录权限固定 `0o700`、文件权限固定 `0o600`
+    /// 批量原子保存指定外观下的有效抓图 PNG 与索引（校验有限正宽高，POSIX `0o600` 无竞态原子写）
     public func saveBatch(_ icons: [String: CachedIconPayload], appearance: IconAppearanceVariant) {
         guard !icons.isEmpty else { return }
+
+        lock.lock()
+        defer { lock.unlock() }
+
         guard ensureSecureDirectoryExists() else { return }
 
-        var index = readIndex()
+        var (index, wasSanitized) = readValidatedIndex()
         let now = Date().timeIntervalSince1970
-        var didMutate = false
+        var didMutate = wasSanitized
 
         for (itemKey, payload) in icons {
             guard !itemKey.isEmpty,
+                  payload.logicalWidth.isFinite,
+                  payload.logicalWidth > 0.0,
+                  payload.logicalHeight.isFinite,
+                  payload.logicalHeight > 0.0,
                   let pngData = Self.encodePNG(payload.image) else {
                 continue
             }
 
             let fileName = Self.fileName(forItemKey: itemKey, appearance: appearance)
             let fileURL = directoryURL.appendingPathComponent(fileName, isDirectory: false)
-            do {
-                try pngData.write(to: fileURL, options: .atomic)
-                applyFilePermissions(to: fileURL)
+            if writeDataAtomicallyMode600(pngData, to: fileURL) {
                 let compositeKey = Self.compositeKey(itemKey: itemKey, appearance: appearance)
                 index[compositeKey] = CachedIconEntry(
                     fileName: fileName,
@@ -128,8 +140,6 @@ public final class IconDiskCache: Sendable {
                     updatedAt: now
                 )
                 didMutate = true
-            } catch {
-                NSLog("BarDeck IconDiskCache failed to write %@: %@", fileName, "\(error)")
             }
         }
 
@@ -138,58 +148,90 @@ public final class IconDiskCache: Sendable {
         }
     }
 
-    /// 仅保留 `validKeys` 内的缓存条目，同步删除已淘汰 PNG 与不在索引中的目录孤儿 `.png` 文件
+    /// 仅保留 `validKeys` 内的合法缓存条目（双外观均受保护），同步删除淘汰 PNG 与目录内未登记孤儿 `.png`；
+    /// 绝不删除 `icon-cache/` 目录之外的任何路径。
     public func prune(retainingKeys validKeys: Set<String>) {
+        lock.lock()
+        defer { lock.unlock() }
+
         let fm = FileManager.default
         guard fm.fileExists(atPath: directoryURL.path) else { return }
 
-        let oldIndex = readIndex()
+        let (oldIndex, wasCorruptedOrSanitized) = readValidatedIndex()
         var nextIndex: [String: CachedIconEntry] = [:]
         var retainedFileNames: Set<String> = []
 
         for (compositeKey, entry) in oldIndex {
-            guard let itemKey = Self.extractItemKey(fromCompositeKey: compositeKey) else {
+            guard let parsed = Self.parseCompositeKey(compositeKey) else {
                 continue
             }
-            if validKeys.contains(itemKey) {
+            if validKeys.contains(parsed.itemKey) {
                 nextIndex[compositeKey] = entry
                 retainedFileNames.insert(entry.fileName)
             } else {
                 let obsoleteURL = directoryURL.appendingPathComponent(entry.fileName, isDirectory: false)
-                try? fm.removeItem(at: obsoleteURL)
-            }
-        }
-
-        if nextIndex != oldIndex {
-            writeIndex(nextIndex)
-        }
-
-        // 清理未登记在索引中的目录孤儿 .png 文件
-        if let contents = try? fm.contentsOfDirectory(at: directoryURL, includingPropertiesForKeys: nil) {
-            for fileURL in contents where fileURL.pathExtension.lowercased() == "png" {
-                let name = fileURL.lastPathComponent
-                if !retainedFileNames.contains(name) {
-                    try? fm.removeItem(at: fileURL)
+                do {
+                    if fm.fileExists(atPath: obsoleteURL.path) {
+                        try fm.removeItem(at: obsoleteURL)
+                    }
+                } catch {
+                    NSLog("BarDeck IconDiskCache failed to remove obsolete file %@: %@", entry.fileName, "\(error)")
                 }
             }
         }
-    }
 
-    /// 隐私清零红线（撤权 / 重置全部配置）：彻底删除 `icon-cache/` 目录内全部 PNG 与索引文件
-    public func clearAll() {
-        let fm = FileManager.default
-        guard fm.fileExists(atPath: directoryURL.path) else { return }
+        if nextIndex != oldIndex || wasCorruptedOrSanitized {
+            writeIndex(nextIndex)
+        }
+
         do {
             let contents = try fm.contentsOfDirectory(at: directoryURL, includingPropertiesForKeys: nil)
-            for url in contents {
-                try fm.removeItem(at: url)
+            for fileURL in contents where fileURL.pathExtension.lowercased() == "png" {
+                let name = fileURL.lastPathComponent
+                if !retainedFileNames.contains(name) {
+                    do {
+                        try fm.removeItem(at: fileURL)
+                    } catch {
+                        NSLog("BarDeck IconDiskCache failed to remove orphan PNG %@: %@", name, "\(error)")
+                    }
+                }
             }
         } catch {
-            NSLog("BarDeck IconDiskCache failed to clear cache directory: %@", "\(error)")
+            NSLog("BarDeck IconDiskCache failed to enumerate directory during prune: %@", "\(error)")
         }
     }
 
-    // MARK: - 内部编解码、索引与权限辅助
+    /// 隐私清零红线（撤权 / 重置全部配置）：逐文件独立容错删除 `icon-cache/` 内全部文件与索引，不因单项失败中断
+    public func clearAll() {
+        lock.lock()
+        defer { lock.unlock() }
+
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: directoryURL.path) else { return }
+
+        do {
+            let contents = try fm.contentsOfDirectory(at: directoryURL, includingPropertiesForKeys: nil)
+            for url in contents {
+                do {
+                    try fm.removeItem(at: url)
+                } catch {
+                    NSLog("BarDeck IconDiskCache clearAll failed to remove %@: %@", url.lastPathComponent, "\(error)")
+                }
+            }
+        } catch {
+            NSLog("BarDeck IconDiskCache clearAll failed to list directory: %@", "\(error)")
+        }
+
+        if fm.fileExists(atPath: indexFileURL.path) {
+            do {
+                try fm.removeItem(at: indexFileURL)
+            } catch {
+                NSLog("BarDeck IconDiskCache clearAll failed to remove index.json: %@", "\(error)")
+            }
+        }
+    }
+
+    // MARK: - 内部编解码、索引校验与无竞态 POSIX 0o600 原子写
 
     private func ensureSecureDirectoryExists() -> Bool {
         let fm = FileManager.default
@@ -207,22 +249,49 @@ public final class IconDiskCache: Sendable {
         }
     }
 
-    private func applyFilePermissions(to url: URL) {
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
-    }
-
-    private func readIndex() -> [String: CachedIconEntry] {
+    /// 读取并严格校验 `index.json`：丢弃任何 `fileName` 不匹配预期 SHA-256 命名或含非有限宽高的条目，防路径穿越
+    private func readValidatedIndex() -> (entries: [String: CachedIconEntry], wasCorruptedOrSanitized: Bool) {
         let fm = FileManager.default
         guard fm.fileExists(atPath: indexFileURL.path) else {
-            return [:]
+            return ([:], false)
         }
+
+        let rawDecoded: [String: CachedIconEntry]
         do {
             let data = try Data(contentsOf: indexFileURL)
-            return try JSONDecoder().decode([String: CachedIconEntry].self, from: data)
+            rawDecoded = try JSONDecoder().decode([String: CachedIconEntry].self, from: data)
         } catch {
             NSLog("BarDeck IconDiskCache failed to decode index.json: %@", "\(error)")
-            return [:]
+            return ([:], true)
         }
+
+        var validated: [String: CachedIconEntry] = [:]
+        var sanitized = false
+
+        for (compositeKey, entry) in rawDecoded {
+            guard let parsed = Self.parseCompositeKey(compositeKey) else {
+                NSLog("BarDeck IconDiskCache dropped malformed index key: %@", compositeKey)
+                sanitized = true
+                continue
+            }
+            let expectedFileName = Self.fileName(forItemKey: parsed.itemKey, appearance: parsed.appearance)
+            guard entry.fileName == expectedFileName,
+                  entry.logicalWidth.isFinite,
+                  entry.logicalWidth > 0.0,
+                  entry.logicalHeight.isFinite,
+                  entry.logicalHeight > 0.0 else {
+                NSLog(
+                    "BarDeck IconDiskCache rejected invalid/tampered entry for key=%@ fileName=%@",
+                    compositeKey,
+                    entry.fileName
+                )
+                sanitized = true
+                continue
+            }
+            validated[compositeKey] = entry
+        }
+
+        return (validated, sanitized)
     }
 
     private func writeIndex(_ index: [String: CachedIconEntry]) {
@@ -231,11 +300,73 @@ public final class IconDiskCache: Sendable {
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             let data = try encoder.encode(index)
-            try data.write(to: indexFileURL, options: .atomic)
-            applyFilePermissions(to: indexFileURL)
+            _ = writeDataAtomicallyMode600(data, to: indexFileURL)
         } catch {
-            NSLog("BarDeck IconDiskCache failed to write index.json: %@", "\(error)")
+            NSLog("BarDeck IconDiskCache failed to encode index.json: %@", "\(error)")
         }
+    }
+
+    /// 使用 POSIX `open(O_CREAT | O_EXCL | O_WRONLY, 0o600)` 写临时文件并 `rename` 原子替换，彻底消除 `0o644` 短暂暴露窗口
+    private func writeDataAtomicallyMode600(_ data: Data, to destinationURL: URL) -> Bool {
+        let tempName = ".\(destinationURL.lastPathComponent).\(UUID().uuidString).tmp"
+        let tempURL = directoryURL.appendingPathComponent(tempName, isDirectory: false)
+        let tempPath = tempURL.path
+        let destPath = destinationURL.path
+
+        let fd = Darwin.open(tempPath, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, mode_t(0o600))
+        guard fd >= 0 else {
+            NSLog("BarDeck IconDiskCache open(0o600) failed for %@: errno=%d", tempName, errno)
+            return false
+        }
+
+        var didRename = false
+        defer {
+            if !didRename {
+                _ = Darwin.unlink(tempPath)
+            }
+        }
+
+        let writeSucceeded: Bool = data.withUnsafeBytes { rawBuffer -> Bool in
+            guard let baseAddress = rawBuffer.baseAddress else {
+                return data.isEmpty
+            }
+            var totalWritten = 0
+            while totalWritten < data.count {
+                let remaining = data.count - totalWritten
+                let written = Darwin.write(fd, baseAddress.advanced(by: totalWritten), remaining)
+                if written < 0 {
+                    if errno == EINTR {
+                        continue
+                    }
+                    NSLog("BarDeck IconDiskCache write failed for %@: errno=%d", tempName, errno)
+                    return false
+                }
+                totalWritten += written
+            }
+            return true
+        }
+
+        // 确保权限严格为 0o600（不受进程 umask 异常放大影响）
+        if writeSucceeded && Darwin.fchmod(fd, mode_t(0o600)) != 0 {
+            NSLog("BarDeck IconDiskCache fchmod(0o600) failed for %@: errno=%d", tempName, errno)
+        }
+
+        if Darwin.close(fd) != 0 {
+            NSLog("BarDeck IconDiskCache close failed for %@: errno=%d", tempName, errno)
+            return false
+        }
+
+        guard writeSucceeded else {
+            return false
+        }
+
+        if Darwin.rename(tempPath, destPath) != 0 {
+            NSLog("BarDeck IconDiskCache rename failed for %@: errno=%d", destinationURL.lastPathComponent, errno)
+            return false
+        }
+
+        didRename = true
+        return true
     }
 
     public static func fileName(forItemKey itemKey: String, appearance: IconAppearanceVariant) -> String {
@@ -246,13 +377,20 @@ public final class IconDiskCache: Sendable {
         "\(appearance.rawValue)|\(itemKey)"
     }
 
-    private static func extractItemKey(fromCompositeKey compositeKey: String) -> String? {
+    private static func parseCompositeKey(_ compositeKey: String) -> (appearance: IconAppearanceVariant, itemKey: String)? {
         guard let barIndex = compositeKey.firstIndex(of: "|") else {
+            return nil
+        }
+        let appearanceRaw = String(compositeKey[..<barIndex])
+        guard let appearance = IconAppearanceVariant(rawValue: appearanceRaw) else {
             return nil
         }
         let nextIndex = compositeKey.index(after: barIndex)
         let key = String(compositeKey[nextIndex...])
-        return key.isEmpty ? nil : key
+        guard !key.isEmpty else {
+            return nil
+        }
+        return (appearance, key)
     }
 
     private static func sha256Hex(_ input: String) -> String {

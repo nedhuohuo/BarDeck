@@ -63,6 +63,7 @@ private struct DisplayCaptureDescriptor {
     let backingScaleFactor: Double
     let isWideNonNotch: Bool
     let isActiveScreen: Bool
+    let isPrimaryScreen: Bool
 }
 
 /// Layer 25 状态栏扫描器：
@@ -196,9 +197,14 @@ final class MenuBarScanner {
         }
 
         let primaryMaxY = Double(primaryScreen.frame.maxY)
-        let resolvedActiveScreen = activeScreen ?? NSScreen.main ?? primaryScreen
-        let activeRightOffset: Double? = activeTriggerFrame.map {
-            Double(resolvedActiveScreen.frame.maxX) - Double($0.minX)
+        // 严逻辑 #1：绝不回退 `?? NSScreen.main` 造成跨屏错配；仅当 activeScreen 真实包含 activeTriggerFrame 才算跨屏右缘偏移
+        let activeRightOffset: Double?
+        if let activeScreen,
+           let activeTriggerFrame,
+           Self.isTriggerFrame(activeTriggerFrame, onMenuBarOf: activeScreen.frame) {
+            activeRightOffset = Double(activeScreen.frame.maxX) - Double(activeTriggerFrame.minX)
+        } else {
+            activeRightOffset = nil
         }
         let ownPID = Int32(getpid())
 
@@ -210,11 +216,12 @@ final class MenuBarScanner {
                 cgTopY: cgTopY,
                 backingScaleFactor: Double(max(1.0, screen.backingScaleFactor)),
                 isWideNonNotch: isWideNonNotch,
-                isActiveScreen: (screen == resolvedActiveScreen)
+                isActiveScreen: (activeScreen != nil && screen == activeScreen),
+                isPrimaryScreen: (screen == primaryScreen)
             )
         }
 
-        // 按基准屏物理左到右排列待抓项，供无 Bundle ID 项按序位对齐
+        // 按基准屏物理左到右排列待抓项，供跨屏等数一一对齐
         let orderedTargets = targetItems.sorted { lhs, rhs in
             if lhs.bounds.minX != rhs.bounds.minX {
                 return lhs.bounds.minX < rhs.bounds.minX
@@ -222,9 +229,11 @@ final class MenuBarScanner {
             return lhs.windowID < rhs.windowID
         }
 
+        var targetKeyByWindowID: [UInt32: String] = [:]
         var targetKeyByUniqueBundle: [String: String] = [:]
         var bundleCounts: [String: Int] = [:]
         for item in orderedTargets {
+            targetKeyByWindowID[item.windowID] = item.itemKey
             if let b = item.bundleIdentifier, !b.isEmpty {
                 bundleCounts[b, default: 0] += 1
             }
@@ -254,7 +263,9 @@ final class MenuBarScanner {
                 let w = Double(bounds.width)
                 let y = Double(bounds.minY)
                 guard h >= 18.0 && h <= 45.0 && w > 0.0 && y >= minBandY && y <= maxBandY else { continue }
-                guard Double(bounds.maxX) > screenMinX - 2.0 && Double(bounds.minX) < screenMaxX + 2.0 else { continue }
+                // 统一使用 midX 归属判定，杜绝横向并排双屏时钟边缘溢出 2pt 串入邻屏
+                let midX = Double(bounds.midX)
+                guard midX >= screenMinX && midX <= screenMaxX else { continue }
 
                 let ownerPID = Int32((entry[kCGWindowOwnerPID as String] as? Int) ?? 0)
                 let ownerName = (entry[kCGWindowOwnerName as String] as? String) ?? ""
@@ -270,7 +281,6 @@ final class MenuBarScanner {
                 )
             }
 
-            // 定位该屏触发锚点左边界，仅取位于触发锚点左侧的收纳池在屏窗口
             let screenTriggerMinX: Double? = resolveTriggerMinXInBand(
                 windows: screenRawWindows,
                 screenFrame: desc.frame,
@@ -289,6 +299,7 @@ final class MenuBarScanner {
                     if ownFramesInCG.contains(where: {
                         abs(Double(win.bounds.minX - $0.minX)) <= 4.0
                             && abs(Double(win.bounds.width - $0.width)) <= 4.0
+                            && abs(Double(win.bounds.minY - $0.minY)) <= 45.0
                     }) {
                         return false
                     }
@@ -306,9 +317,29 @@ final class MenuBarScanner {
 
             guard !screenStorageWindows.isEmpty else { continue }
 
-            // ① 优先按 cgWindowName 提取的第三方 Bundle ID 唯一匹配
             var matchedWindowIDs: Set<UInt32> = []
             var matchedTargetKeys: Set<String> = []
+
+            // ⓪ 主屏自身窗口最优先按真实 windowID 精确匹配，绝不被其他窗口抢位
+            if desc.isPrimaryScreen {
+                for win in screenStorageWindows {
+                    if let targetKey = targetKeyByWindowID[win.windowID] {
+                        let candidate = CaptureWindowCandidate(
+                            windowID: win.windowID,
+                            bounds: win.bounds,
+                            backingScaleFactor: desc.backingScaleFactor,
+                            isWideNonNotch: desc.isWideNonNotch,
+                            isActiveScreen: desc.isActiveScreen
+                        )
+                        candidatesByKey[targetKey, default: []].append(candidate)
+                        matchedWindowIDs.insert(win.windowID)
+                        matchedTargetKeys.insert(targetKey)
+                    }
+                }
+                continue
+            }
+
+            // ① 跨屏镜像优先按 cgWindowName 提取的第三方 Bundle ID 唯一匹配
             var screenBundleCounts: [String: Int] = [:]
             for win in screenStorageWindows {
                 if let b = SectionReconciler.extractThirdPartyBundleID(
@@ -340,32 +371,24 @@ final class MenuBarScanner {
                 matchedTargetKeys.insert(targetKey)
             }
 
-            // ② 未带 Bundle ID 的项按左到右相对序位 + 宽度误差 <= 2.0pt 对齐
+            // ② 仅当剩余未匹配窗口数 == 基准屏剩余目标数 且逐项宽度差 <= 2.0pt 时一一对齐；数量不等直接跳过防错配落盘
             let remainingWindows = screenStorageWindows.filter { !matchedWindowIDs.contains($0.windowID) }
             let remainingTargets = orderedTargets.filter { !matchedTargetKeys.contains($0.itemKey) }
-            var windowCursor = 0
-
-            for target in remainingTargets {
-                let targetWidth = Double(target.bounds.width)
-                var chosenIndex: Int?
-                for idx in windowCursor..<remainingWindows.count {
-                    let candWidth = Double(remainingWindows[idx].bounds.width)
-                    if abs(candWidth - targetWidth) <= 2.0 {
-                        chosenIndex = idx
-                        break
-                    }
+            if !remainingWindows.isEmpty && remainingWindows.count == remainingTargets.count {
+                let allWidthsMatch = zip(remainingWindows, remainingTargets).allSatisfy { win, target in
+                    abs(Double(win.bounds.width) - Double(target.bounds.width)) <= 2.0
                 }
-                if let idx = chosenIndex {
-                    let win = remainingWindows[idx]
-                    let candidate = CaptureWindowCandidate(
-                        windowID: win.windowID,
-                        bounds: win.bounds,
-                        backingScaleFactor: desc.backingScaleFactor,
-                        isWideNonNotch: desc.isWideNonNotch,
-                        isActiveScreen: desc.isActiveScreen
-                    )
-                    candidatesByKey[target.itemKey, default: []].append(candidate)
-                    windowCursor = idx + 1
+                if allWidthsMatch {
+                    for (win, target) in zip(remainingWindows, remainingTargets) {
+                        let candidate = CaptureWindowCandidate(
+                            windowID: win.windowID,
+                            bounds: win.bounds,
+                            backingScaleFactor: desc.backingScaleFactor,
+                            isWideNonNotch: desc.isWideNonNotch,
+                            isActiveScreen: desc.isActiveScreen
+                        )
+                        candidatesByKey[target.itemKey, default: []].append(candidate)
+                    }
                 }
             }
         }
@@ -393,8 +416,7 @@ final class MenuBarScanner {
         fallbackRightOffset: Double?
     ) -> Double? {
         if let activeFrame = activeTriggerFrame,
-           Double(activeFrame.midX) >= Double(screenFrame.minX) - 2.0,
-           Double(activeFrame.midX) <= Double(screenFrame.maxX) + 2.0 {
+           Self.isTriggerFrame(activeFrame, onMenuBarOf: screenFrame) {
             return Double(activeFrame.minX)
         }
         if let namedTrigger = windows.first(where: {
@@ -536,31 +558,29 @@ final class MenuBarScanner {
             )
         }
 
-        // 定位主屏超宽幕布（width >= 1000 且 maxX 落在主屏水平区间）
-        let primaryCurtain: RawLayer25Window?
-        if let primaryFrame = primaryScreenFrame {
-            primaryCurtain = primaryBandWindows.first { win in
-                Double(win.bounds.width) >= 1000.0
-                    && Double(win.bounds.maxX) >= Double(primaryFrame.minX) - 2.0
-                    && Double(win.bounds.maxX) <= Double(primaryFrame.maxX) + 4.0
-            }
-        } else {
-            primaryCurtain = primaryBandWindows.first { Double($0.bounds.width) >= 1000.0 }
+        guard let primaryFrame = primaryScreenFrame else {
+            return DetachedScanPayload(items: [], axElementsByKey: [:], primaryTriggerMinX: nil)
         }
 
-        // 计算主屏基准 `primaryTriggerMinX`（三步法：主屏直接取值 → 主屏 Layer25 查找 → 跨屏右缘等距换算）
+        // 定位主屏超宽幕布（width >= 1000 且 maxX 落在主屏水平区间）
+        let primaryCurtain = primaryBandWindows.first { win in
+            Double(win.bounds.width) >= 1000.0
+                && Double(win.bounds.maxX) >= Double(primaryFrame.minX) - 2.0
+                && Double(win.bounds.maxX) <= Double(primaryFrame.maxX) + 4.0
+        }
+
+        // 计算主屏基准 `primaryTriggerMinX`（三步确定性解析：主屏直接取值 → 主屏精确名匹配 → 跨屏右缘等距换算）
         let primaryTriggerMinX = resolvePrimaryTriggerMinX(
-            primaryScreenFrame: primaryScreenFrame,
+            primaryFrame: primaryFrame,
             activeTriggerFrame: activeTriggerFrame,
             activeScreenFrame: activeScreenFrame,
-            primaryBandWindows: primaryBandWindows,
-            primaryCurtain: primaryCurtain
+            primaryBandWindows: primaryBandWindows
         )
 
-        // 严格隔离横向并排外接屏：仅保留主屏在屏区间项 + 紧贴主屏超宽幕布向左连续的隐藏图标链（相邻间距 <= 8pt）
+        // 严格隔离横向并排外接屏：仅保留 midX 落主屏内的项 + 紧贴主屏超宽幕布向左连续的隐藏图标链（相邻间距 <= 8pt）
         let isolatedWindows = isolatePrimaryScreenWindows(
             primaryBandWindows: primaryBandWindows,
-            primaryScreenFrame: primaryScreenFrame,
+            primaryFrame: primaryFrame,
             primaryCurtain: primaryCurtain
         )
 
@@ -593,6 +613,7 @@ final class MenuBarScanner {
             let matchesOwnFrame = ownFramesInCG.contains { ownFrame in
                 abs(Double(bounds.minX - ownFrame.minX)) <= 4.0
                     && abs(Double(bounds.width - ownFrame.width)) <= 4.0
+                    && abs(Double(bounds.minY - ownFrame.minY)) <= 45.0
             }
             if matchesOwnFrame {
                 continue
@@ -652,70 +673,62 @@ final class MenuBarScanner {
         )
     }
 
-    /// 解析主屏基准 `primaryTriggerMinX`（绝不拿外接屏触发坐标直接比主屏图标）
+    /// 判断 AppKit 坐标系下的 `triggerFrame` 是否真实属于目标屏顶部菜单栏带（兼容自动隐藏收起态 `midY ≈ maxY + 16.5`，排除下方副屏）
+    private nonisolated static func isTriggerFrame(_ triggerFrame: CGRect, onMenuBarOf screenFrame: CGRect) -> Bool {
+        let midX = Double(triggerFrame.midX)
+        let midY = Double(triggerFrame.midY)
+        return midX >= Double(screenFrame.minX)
+            && midX <= Double(screenFrame.maxX)
+            && midY >= Double(screenFrame.maxY) - 60.0
+            && midY <= Double(screenFrame.maxY) + 60.0
+    }
+
+    /// 解析主屏基准 `primaryTriggerMinX`（绝不拿外接屏触发坐标直接比主屏图标，不做启发式宽度猜测）
     private nonisolated static func resolvePrimaryTriggerMinX(
-        primaryScreenFrame: CGRect?,
+        primaryFrame: CGRect,
         activeTriggerFrame: CGRect?,
         activeScreenFrame: CGRect?,
-        primaryBandWindows: [RawLayer25Window],
-        primaryCurtain: RawLayer25Window?
+        primaryBandWindows: [RawLayer25Window]
     ) -> Double? {
-        guard let primaryFrame = primaryScreenFrame else {
-            return activeTriggerFrame.map { Double($0.minX) }
-        }
-
-        // ① 当前 activeTriggerFrame 落在主屏内，直接取其 minX
+        // ① 当前 activeTriggerFrame 真实落在主屏顶部菜单栏带内，直接取其 minX
         if let activeTrigger = activeTriggerFrame,
-           Double(activeTrigger.midX) >= Double(primaryFrame.minX) - 2.0,
-           Double(activeTrigger.midX) <= Double(primaryFrame.maxX) + 2.0,
-           Double(activeTrigger.midY) >= Double(primaryFrame.minY) - 2.0,
-           Double(activeTrigger.midY) <= Double(primaryFrame.maxY) + 2.0 {
+           isTriggerFrame(activeTrigger, onMenuBarOf: primaryFrame) {
             return Double(activeTrigger.minX)
         }
 
-        // ② 在主屏 Layer 25 区间内查找 BarDeck 自身触发窗或紧贴主屏超宽幕布右侧的触发窗
+        // ② 仅凭主屏 Layer 25 内精确 `com.bardeck.statusitem.trigger` 名称匹配（不做宽度猜测）
         let onPrimaryWindows = primaryBandWindows.filter { win in
-            Double(win.bounds.minX) >= Double(primaryFrame.minX) - 2.0
-                && Double(win.bounds.minX) <= Double(primaryFrame.maxX) + 2.0
+            let midX = Double(win.bounds.midX)
+            return midX >= Double(primaryFrame.minX) && midX <= Double(primaryFrame.maxX)
         }
         if let namedTrigger = onPrimaryWindows.first(where: {
             $0.cgWindowName?.lowercased().contains("com.bardeck.statusitem.trigger") == true
         }) {
             return Double(namedTrigger.bounds.minX)
         }
-        if let curtain = primaryCurtain {
-            let curtainRight = Double(curtain.bounds.maxX)
-            if let adjacentTrigger = onPrimaryWindows.first(where: { win in
-                let w = Double(win.bounds.width)
-                return w >= 20.0 && w <= 60.0 && abs(Double(win.bounds.minX) - curtainRight) <= 6.0
-            }) {
-                return Double(adjacentTrigger.bounds.minX)
-            }
-        }
 
-        // ③ 跨屏右缘等距公式换算：primaryMaxX - (activeScreenMaxX - activeTriggerMinX)
-        if let activeScreen = activeScreenFrame, let activeTrigger = activeTriggerFrame {
+        // ③ 仅当 activeScreenFrame 真实包含 activeTriggerFrame（含顶部菜单栏 Y 带）时，执行跨屏右缘等距换算
+        if let activeScreen = activeScreenFrame,
+           let activeTrigger = activeTriggerFrame,
+           isTriggerFrame(activeTrigger, onMenuBarOf: activeScreen) {
             return Double(primaryFrame.maxX) - (Double(activeScreen.maxX) - Double(activeTrigger.minX))
         }
         return nil
     }
 
-    /// 严格隔离横向并排外接屏：仅保留主屏在屏区间项 + 紧贴主屏幕布 `minX` 向左连续（间距 <= 8pt）的隐藏链
+    /// 严格隔离横向并排外接屏：仅保留 `midX` 落主屏内的项 + 紧贴主屏幕布 `minX` 向左连续（间距 <= 8pt）的隐藏链
     private nonisolated static func isolatePrimaryScreenWindows(
         primaryBandWindows: [RawLayer25Window],
-        primaryScreenFrame: CGRect?,
+        primaryFrame: CGRect,
         primaryCurtain: RawLayer25Window?
     ) -> [RawLayer25Window] {
-        guard let primaryFrame = primaryScreenFrame else {
-            return primaryBandWindows
-        }
-
         let primaryMinX = Double(primaryFrame.minX)
         let primaryMaxX = Double(primaryFrame.maxX)
         var keptIDs: Set<UInt32> = []
 
         for win in primaryBandWindows {
-            if Double(win.bounds.maxX) > primaryMinX - 2.0 && Double(win.bounds.minX) < primaryMaxX + 2.0 {
+            let midX = Double(win.bounds.midX)
+            if midX >= primaryMinX && midX <= primaryMaxX {
                 keptIDs.insert(win.windowID)
             }
         }

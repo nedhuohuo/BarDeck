@@ -271,12 +271,14 @@ struct GroupingSettingsView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                    .disabled(controller.isFinishingOrganizeTopBar)
 
                     Button("完成并锁定") {
                         controller.finishOrganizeTopBar()
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
+                    .disabled(controller.isFinishingOrganizeTopBar)
                 } else {
                     Button {
                         controller.beginOrganizeTopBar()
@@ -294,6 +296,7 @@ struct GroupingSettingsView: View {
                     Image(systemName: "hand.point.up.left.fill")
                         .foregroundStyle(Color.accentColor)
                         .padding(.top, 1)
+                        .accessibilityHidden(true)
                     Text("顶部菜单栏已全部展开：请按住 ⌘ 将要常驻的图标拖至 BarDeck 右侧，其余留左侧，完成后点击「完成并锁定」。")
                         .font(.callout)
                         .foregroundStyle(ThemeTokens.textPrimary)

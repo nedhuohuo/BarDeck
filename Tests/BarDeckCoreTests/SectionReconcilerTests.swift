@@ -829,14 +829,36 @@ final class SectionReconcilerTests: XCTestCase {
             ownWindowIDs: []
         )
 
-        // 当次会话内存结果仍正常包含在线的未归属项
+        // 当次会话内存结果仍正常包含在线的未归属项，且离线历史 wid 已被清洗
         XCTAssertTrue(reconciled.secondaryItems.contains { $0.itemKey == "unattributed::wid::910" })
         XCTAssertTrue(reconciled.secondaryItems.contains { $0.itemKey == "com.tencent.xinWeChat::slot::0" })
 
-        // 持久化配置中绝不包含任何 unattributed::wid::*，同时完整保留正常第三方离线配置
-        let persistedKeys = reconciled.updatedPersistedConfigs.map(\.itemKey)
-        XCTAssertFalse(persistedKeys.contains { SectionReconciler.isEphemeralUnattributedKey($0) })
-        XCTAssertTrue(persistedKeys.contains("com.tencent.xinWeChat::slot::0"))
-        XCTAssertTrue(persistedKeys.contains("com.offline.keepme::slot::0"))
+        let sessionKeys = reconciled.updatedPersistedConfigs.map(\.itemKey)
+        XCTAssertTrue(sessionKeys.contains("unattributed::wid::910"))
+        XCTAssertFalse(sessionKeys.contains("unattributed::wid::500"))
+        XCTAssertFalse(sessionKeys.contains("unattributed::wid::501"))
+
+        // 当次会话内可将在线 unattributed::wid::910 正常拖入 .hidden
+        let moveResult = SectionReconciler.moveItem(
+            itemKey: "unattributed::wid::910",
+            to: .hidden,
+            at: 0,
+            in: reconciled.updatedPersistedConfigs
+        )
+        guard case .success(let afterSessionMove) = moveResult else {
+            XCTFail("Expected online ephemeral item moveItem to .hidden to succeed during session")
+            return
+        }
+        XCTAssertEqual(
+            afterSessionMove.first(where: { $0.itemKey == "unattributed::wid::910" })?.section,
+            .hidden
+        )
+
+        // 落盘过滤函数必须剔除全部 unattributed::wid::*，同时完整保留第三方已归属 App 的在线与离线记忆
+        let diskConfigs = SectionReconciler.configsForDiskPersistence(afterSessionMove)
+        let diskKeys = diskConfigs.map(\.itemKey)
+        XCTAssertFalse(diskKeys.contains { SectionReconciler.isEphemeralUnattributedKey($0) })
+        XCTAssertTrue(diskKeys.contains("com.tencent.xinWeChat::slot::0"))
+        XCTAssertTrue(diskKeys.contains("com.offline.keepme::slot::0"))
     }
 }
