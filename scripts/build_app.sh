@@ -5,7 +5,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 APP_DIR="$ROOT_DIR/build/BarDeck.app"
 ICON_FILE="$ROOT_DIR/Resources/AppIcon.icns"
-SIGN_IDENTITY="${SIGN_IDENTITY:-Apple Development: huonaihe@qq.com (AZKQ752KB5)}"
+# 使用环境变量 BARDECK_CODESIGN_IDENTITY 指定本地证书；未设置时默认采用 ad-hoc (-) 签名
+SIGN_IDENTITY="${BARDECK_CODESIGN_IDENTITY:--}"
 BUNDLE_ID="com.bardeck.app"
 
 cd "$ROOT_DIR"

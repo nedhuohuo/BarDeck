@@ -4,7 +4,13 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 APP_DIR="$ROOT_DIR/build/BarDeck.app"
-DMG_PATH="$ROOT_DIR/build/BarDeck-1.0.0-arm64.dmg"
+INFO_PLIST="$ROOT_DIR/Resources/Info.plist"
+VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$INFO_PLIST")"
+if [[ -z "$VERSION" ]]; then
+  echo "Error: failed to read CFBundleShortVersionString from $INFO_PLIST" >&2
+  exit 1
+fi
+DMG_PATH="$ROOT_DIR/build/BarDeck-${VERSION}-arm64.dmg"
 STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/bardeck-dmg-stage.XXXXXX")"
 
 cleanup() {

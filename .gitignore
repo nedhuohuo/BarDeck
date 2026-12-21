@@ -1,5 +1,9 @@
 .build/
 build/
+DerivedData/
+.swiftpm/
 .DS_Store
 *.dmg
-.swiftpm/
+*.app
+*.sha256
+*.xcuserstate

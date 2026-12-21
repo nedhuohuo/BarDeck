@@ -1,0 +1,93 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (leave empty to use v<CFBundleShortVersionString>)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  package-and-release:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve version and target tag
+        id: meta
+        run: |
+          VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Resources/Info.plist)"
+          if [[ -z "$VERSION" ]]; then
+            echo "Error: CFBundleShortVersionString is empty in Resources/Info.plist" >&2
+            exit 1
+          fi
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            TAG="${{ inputs.tag }}"
+            if [[ -z "$TAG" ]]; then
+              TAG="v${VERSION}"
+            fi
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          if [[ "$TAG" != "v${VERSION}" ]]; then
+            echo "Error: tag ($TAG) does not match Resources/Info.plist version (v${VERSION})" >&2
+            exit 1
+          fi
+          DMG_NAME="BarDeck-${VERSION}-arm64.dmg"
+          SHA_NAME="${DMG_NAME}.sha256"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "dmg_name=${DMG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "sha_name=${SHA_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Check whether DMG asset already exists on release
+        id: check_asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          DMG_NAME="${{ steps.meta.outputs.dmg_name }}"
+          if gh release view "$TAG" --json assets --jq '.assets[].name' 2>/dev/null | grep -Fxq "$DMG_NAME"; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "Asset ${DMG_NAME} already exists on release ${TAG}; skipping build/upload to preserve existing signed artifact."
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run unit tests
+        if: steps.check_asset.outputs.exists == 'false'
+        run: swift test
+
+      - name: Build Release app bundle (ad-hoc)
+        if: steps.check_asset.outputs.exists == 'false'
+        run: ./scripts/build_app.sh
+
+      - name: Package DMG and compute SHA-256
+        if: steps.check_asset.outputs.exists == 'false'
+        run: |
+          ./scripts/package_dmg.sh
+          (cd build && shasum -a 256 "${{ steps.meta.outputs.dmg_name }}" > "${{ steps.meta.outputs.sha_name }}")
+
+      - name: Create or upload release assets
+        if: steps.check_asset.outputs.exists == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          DMG_PATH="build/${{ steps.meta.outputs.dmg_name }}"
+          SHA_PATH="build/${{ steps.meta.outputs.sha_name }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$DMG_PATH" "$SHA_PATH"
+          else
+            gh release create "$TAG" "$DMG_PATH" "$SHA_PATH" \
+              --title "BarDeck ${TAG}" \
+              --generate-notes
+          fi
