@@ -464,7 +464,7 @@ private struct SecondaryIconSlotView: View {
                 .interpolation(.high)
                 .resizable()
                 .aspectRatio(contentMode: .fit)
-                .frame(maxWidth: slotWidth - 6, maxHeight: slotHeight - 4)
+                .frame(maxWidth: slotWidth - 4, maxHeight: slotHeight - 4)
         } else if let appIcon = entry.fallbackAppIcon {
             Image(nsImage: appIcon)
                 .resizable()

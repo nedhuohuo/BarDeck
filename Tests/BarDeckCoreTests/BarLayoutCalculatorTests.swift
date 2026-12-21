@@ -22,7 +22,7 @@ final class BarLayoutCalculatorTests: XCTestCase {
     }
 
     func testSingleRowFiveItemsAndAdaptiveWideSlot() {
-        // 含微信宽角标 46pt，其余 22pt
+        // 含微信宽角标 46pt，其余 22pt（紧凑槽宽：46+4=50pt，最小槽位 28pt，行高 28+6*2=40pt）
         let layout = BarLayoutCalculator.calculate(
             screenFrame: mbp14Frame,
             menuBarHeight: 37.0,
@@ -33,15 +33,16 @@ final class BarLayoutCalculatorTests: XCTestCase {
         XCTAssertFalse(layout.isEmptyCapsule)
         XCTAssertEqual(layout.rows.count, 1)
         XCTAssertFalse(layout.needsVerticalScroll)
-        XCTAssertEqual(layout.rows[0][0].width, 58.0, accuracy: 0.5) // 46 + 12
-        XCTAssertEqual(layout.rows[0][1].width, 34.0, accuracy: 0.5) // 最小槽位 34pt
-        XCTAssertEqual(layout.panelFrame.height, 46.0, accuracy: 0.5) // 30 + 8*2
+        XCTAssertEqual(layout.rows[0][0].width, 50.0, accuracy: 0.5) // 46 + 4
+        XCTAssertEqual(layout.rows[0][1].width, 28.0, accuracy: 0.5) // 最小槽位 28pt
+        XCTAssertEqual(layout.panelFrame.height, 40.0, accuracy: 0.5) // 28 + 6*2
         XCTAssertEqual(layout.panelFrame.maxY, 939.0, accuracy: 0.5)
     }
 
     func testToolsAreaWidthAccommodatesRefreshButtonAndFourteenItemsWrapWithinThreeRows() {
         XCTAssertEqual(BarLayoutCalculator.toolsAreaWidth, 160.0, accuracy: 0.1)
-        let widths = Array(repeating: 24.0, count: 14) // 每槽 36pt
+        XCTAssertEqual(BarLayoutCalculator.fallbackIconSlotWidth, 28.0, accuracy: 0.1)
+        let widths = Array(repeating: 24.0, count: 14) // 每槽 28pt
         let layout = BarLayoutCalculator.calculate(
             screenFrame: mbp14Frame,
             menuBarHeight: 37.0,
@@ -52,13 +53,13 @@ final class BarLayoutCalculatorTests: XCTestCase {
         XCTAssertGreaterThan(layout.rows.count, 1)
         XCTAssertLessThanOrEqual(layout.rows.count, 3)
         XCTAssertFalse(layout.needsVerticalScroll)
-        XCTAssertLessThanOrEqual(layout.iconAreaHeight, 102.0)
+        XCTAssertLessThanOrEqual(layout.iconAreaHeight, 92.0)
         XCTAssertLessThanOrEqual(layout.panelFrame.width, 560.0)
     }
 
-    func testTwentyFourItemsCapHeightAt102ptAndEnableVerticalScroll() {
-        // 24 个宽度 42pt 的宽角标项（槽位 54pt），必超过 3 行
-        let widths = Array(repeating: 42.0, count: 24)
+    func testTwentyEightItemsCapHeightAt92ptAndEnableVerticalScroll() {
+        // 极限紧凑下单行可放 8 个 46pt 宽槽位（8*46+7*2=382<=384），28 个必超 3 行并触发 92pt 滚动上限
+        let widths = Array(repeating: 42.0, count: 28)
         let layout = BarLayoutCalculator.calculate(
             screenFrame: mbp14Frame,
             menuBarHeight: 37.0,
@@ -68,8 +69,8 @@ final class BarLayoutCalculatorTests: XCTestCase {
 
         XCTAssertGreaterThan(layout.rows.count, 3)
         XCTAssertTrue(layout.needsVerticalScroll)
-        XCTAssertEqual(layout.iconAreaHeight, 102.0, accuracy: 0.5)
-        XCTAssertEqual(layout.panelFrame.height, 118.0, accuracy: 0.5) // 102 + 8*2
+        XCTAssertEqual(layout.iconAreaHeight, 92.0, accuracy: 0.5) // 3*28 + 2*4
+        XCTAssertEqual(layout.panelFrame.height, 104.0, accuracy: 0.5) // 92 + 6*2
     }
 
     func testScreenEdgeClampingEnforces12ptMargins() {

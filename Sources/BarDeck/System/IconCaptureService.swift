@@ -538,13 +538,29 @@ final class IconCaptureService {
         do {
             let cgImage = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
             let isValid = Self.isNonBlankIconImage(cgImage)
+            if isValid {
+                let trimmed = IconPixelAnalyzer.trimHorizontalTransparentMargins(
+                    cgImage: cgImage,
+                    scale: scale
+                )
+                return SingleFrameCaptureOutcome(
+                    icon: CapturedMenuBarIcon(
+                        itemKey: itemKey,
+                        image: trimmed.image,
+                        logicalWidth: trimmed.logicalWidth,
+                        logicalHeight: trimmed.logicalHeight,
+                        state: .valid
+                    ),
+                    isPermissionDeniedError: false
+                )
+            }
             return SingleFrameCaptureOutcome(
                 icon: CapturedMenuBarIcon(
                     itemKey: itemKey,
-                    image: isValid ? cgImage : nil,
+                    image: nil,
                     logicalWidth: logicalWidth,
                     logicalHeight: logicalHeight,
-                    state: isValid ? .valid : .blankFallback
+                    state: .blankFallback
                 ),
                 isPermissionDeniedError: false
             )

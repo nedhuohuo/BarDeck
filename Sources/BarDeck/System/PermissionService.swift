@@ -150,6 +150,30 @@ final class PermissionService {
         return nil
     }
 
+    /// 按顶部菜单栏带定位状态栏触发器所在屏幕（与 `MenuBarScanner.isTriggerFrame` 保持唯一真相源）：
+    /// `midX ∈ [minX - 4, maxX + 4]` 且 `midY ∈ [maxY - 60, maxY + 60]`，
+    /// 杜绝自动隐藏收起态下主屏触发器（`midY ≈ maxY + 16.5`）被误判落入正上方外接屏。
+    func screen(forMenuBarWindowFrame frame: CGRect) -> NSScreen? {
+        let midX = Double(frame.midX)
+        let midY = Double(frame.midY)
+        var bestScreen: NSScreen?
+        var bestDistance = Double.greatestFiniteMagnitude
+
+        for screen in NSScreen.screens {
+            let sFrame = screen.frame
+            let matchesX = midX >= Double(sFrame.minX) - 4.0 && midX <= Double(sFrame.maxX) + 4.0
+            let matchesTopBand = midY >= Double(sFrame.maxY) - 60.0 && midY <= Double(sFrame.maxY) + 60.0
+            if matchesX && matchesTopBand {
+                let dist = abs(Double(sFrame.maxY) - midY)
+                if dist < bestDistance {
+                    bestDistance = dist
+                    bestScreen = screen
+                }
+            }
+        }
+        return bestScreen
+    }
+
     /// 采样指定屏幕（或默认主屏）顶部 Layer 25 状态栏窗口的中位 Y 坐标，兼容全部上下/左右多显示器
     func sampleTopMenuBarMinY(for geometry: ScreenMenuBarGeometry? = nil) -> Double? {
         if let geometry {

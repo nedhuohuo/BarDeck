@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 /// 内存 RGBA 像素分析指标（用于空白帧判定与回归单测）
@@ -65,5 +66,93 @@ public enum IconPixelAnalyzer {
         bytes.withUnsafeBufferPointer { buffer in
             analyzePremultipliedRGBA(bytes: buffer, pixelCount: pixelCount)
         }
+    }
+
+    /// 自动裁剪抓图左右纯透明留白（仅裁水平透明边，绝不裁剪高度与前景/未读角标文字）：
+    /// - 全程在 `buffer.withUnsafeMutableBytes` 内完成 RGBA 采样，无临时指针逃逸；
+    /// - 寻找最左/最右非透明列（`alpha >= 8`），左右各留 `horizontalPaddingPt` 呼吸边并夹紧至 `[0, width]`；
+    /// - 全透明或 `cropping` 失败时安全原样返回原始图像与逻辑尺寸。
+    public static func trimHorizontalTransparentMargins(
+        cgImage: CGImage,
+        scale: Double,
+        horizontalPaddingPt: Double = 2.0
+    ) -> (image: CGImage, logicalWidth: Double, logicalHeight: Double) {
+        let effectiveScale = (scale.isFinite && scale > 0.0) ? scale : 1.0
+        let width = cgImage.width
+        let height = cgImage.height
+        let fallbackLogicalWidth = Double(width) / effectiveScale
+        let fallbackLogicalHeight = Double(height) / effectiveScale
+
+        guard width > 0, height > 0 else {
+            return (cgImage, fallbackLogicalWidth, fallbackLogicalHeight)
+        }
+
+        let bytesPerPixel = 4
+        let bytesPerRow = width * bytesPerPixel
+        var buffer = [UInt8](repeating: 0, count: height * bytesPerRow)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+
+        let boundsX: (minX: Int, maxX: Int)? = buffer.withUnsafeMutableBytes { rawBuffer -> (Int, Int)? in
+            guard let baseAddress = rawBuffer.baseAddress,
+                  let context = CGContext(
+                      data: baseAddress,
+                      width: width,
+                      height: height,
+                      bitsPerComponent: 8,
+                      bytesPerRow: bytesPerRow,
+                      space: colorSpace,
+                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                  ) else {
+                return nil
+            }
+
+            let drawRect = CGRect(x: 0, y: 0, width: width, height: height)
+            context.clear(drawRect)
+            context.draw(cgImage, in: drawRect)
+
+            let bytes = rawBuffer.bindMemory(to: UInt8.self)
+            var foundMinX = width
+            var foundMaxX = -1
+
+            for y in 0..<height {
+                let rowBase = y * bytesPerRow
+                for x in 0..<width {
+                    let alpha = bytes[rowBase + x * 4 + 3]
+                    if alpha >= 8 {
+                        if x < foundMinX { foundMinX = x }
+                        if x > foundMaxX { foundMaxX = x }
+                    }
+                }
+            }
+
+            guard foundMaxX >= foundMinX else {
+                return nil
+            }
+            return (foundMinX, foundMaxX)
+        }
+
+        guard let boundsX else {
+            return (cgImage, fallbackLogicalWidth, fallbackLogicalHeight)
+        }
+
+        let padPx = max(0, Int(ceil(max(0.0, horizontalPaddingPt) * effectiveScale)))
+        let cropStartX = max(0, boundsX.minX - padPx)
+        let cropEndX = min(width, boundsX.maxX + 1 + padPx)
+        let cropWidth = cropEndX - cropStartX
+
+        guard cropWidth > 0, cropWidth < width else {
+            return (cgImage, fallbackLogicalWidth, fallbackLogicalHeight)
+        }
+
+        let cropRect = CGRect(x: cropStartX, y: 0, width: cropWidth, height: height)
+        guard let cropped = cgImage.cropping(to: cropRect) else {
+            return (cgImage, fallbackLogicalWidth, fallbackLogicalHeight)
+        }
+
+        return (
+            image: cropped,
+            logicalWidth: Double(cropped.width) / effectiveScale,
+            logicalHeight: Double(cropped.height) / effectiveScale
+        )
     }
 }

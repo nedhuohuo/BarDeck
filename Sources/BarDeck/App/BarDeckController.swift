@@ -477,9 +477,9 @@ final class BarDeckController: ObservableObject {
         let ownFramesBefore = statusBarManager.ownStatusItemFramesInCG()
         let ownBundleID = Bundle.main.bundleIdentifier ?? "com.bardeck.app"
         let activeTriggerFrame = statusBarManager.triggerWindowFrameInAppKit()
-        // 严逻辑 #1：绝不跨屏回退 `?? NSScreen.main`，仅采用真实包含触发图标的屏幕
+        // 使用顶部菜单栏带归属判定，防止自动隐藏收起态主屏触发器（midY ≈ maxY + 16.5）误落正上方外接屏
         let activeScreenFrame: CGRect? = activeTriggerFrame.flatMap {
-            permissionService.screen(containingAppKitPoint: CGPoint(x: $0.midX, y: $0.midY))?.frame
+            permissionService.screen(forMenuBarWindowFrame: $0)?.frame
         }
 
         let scanOutput = await scanner.scanAsync(
@@ -551,7 +551,7 @@ final class BarDeckController: ObservableObject {
             targets: targets,
             geometry: geometry,
             allowCursorReveal: true,
-            batchTimeoutMs: 450
+            batchTimeoutMs: 700
         )
     }
 
@@ -956,7 +956,7 @@ final class BarDeckController: ObservableObject {
         let captureAppearance = currentAppearanceVariant()
         let triggerFrame = statusBarManager.triggerWindowFrameInAppKit()
         let activeScreen = triggerFrame.flatMap {
-            permissionService.screen(containingAppKitPoint: CGPoint(x: $0.midX, y: $0.midY))
+            permissionService.screen(forMenuBarWindowFrame: $0)
         }
         let candidatesByKey = scanner.findCaptureCandidatesAcrossScreens(
             for: targets,
@@ -1203,10 +1203,13 @@ final class BarDeckController: ObservableObject {
         }
         let triggerCenterX = Double(triggerFrame.midX)
         let widths = secondaryItems.map { item -> Double in
-            if let captured = capturedIconsByKey[item.itemKey] {
+            if let captured = capturedIconsByKey[item.itemKey],
+               captured.state == .valid,
+               captured.image != nil {
                 return captured.logicalWidth
             }
-            return Double(item.bounds.width)
+            // 无有效抓图时统一按 28pt 紧凑兜底槽位计算，避免使用未裁剪的 38~73pt 原始窗口宽度
+            return max(0.0, BarLayoutCalculator.fallbackIconSlotWidth - BarLayoutCalculator.slotHorizontalInset)
         }
         return BarLayoutCalculator.calculate(
             screenFrame: geometry.screenFrame,
@@ -1219,12 +1222,17 @@ final class BarDeckController: ObservableObject {
     private func makeSecondaryBarView(layout: SecondaryBarLayoutResult, backingScale: Double) -> SecondaryBarView {
         let displayItems: [SecondaryBarDisplayItem] = secondaryItems.map { item in
             let captured = capturedIconsByKey[item.itemKey]
-            let rawWidth = captured?.logicalWidth ?? Double(item.bounds.width)
+            let resolvedSlotWidth: Double
+            if let captured, captured.state == .valid, captured.image != nil {
+                resolvedSlotWidth = BarLayoutCalculator.slotWidth(forCapturedWidth: captured.logicalWidth)
+            } else {
+                resolvedSlotWidth = BarLayoutCalculator.fallbackIconSlotWidth
+            }
             return SecondaryBarDisplayItem(
                 item: item,
                 capturedIcon: captured,
                 fallbackAppIcon: appIconsByKey[item.itemKey],
-                slotWidth: BarLayoutCalculator.slotWidth(forCapturedWidth: rawWidth)
+                slotWidth: resolvedSlotWidth
             )
         }
         return SecondaryBarView(
@@ -1780,7 +1788,7 @@ final class BarDeckController: ObservableObject {
 
     private func currentActiveGeometry() -> ScreenMenuBarGeometry? {
         if let triggerFrame = statusBarManager.triggerWindowFrameInAppKit(),
-           let screen = permissionService.screen(containingAppKitPoint: CGPoint(x: triggerFrame.midX, y: triggerFrame.midY)) {
+           let screen = permissionService.screen(forMenuBarWindowFrame: triggerFrame) {
             return permissionService.readScreenGeometry(for: screen)
         }
         return permissionService.readScreenGeometry()

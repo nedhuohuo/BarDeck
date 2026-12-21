@@ -44,24 +44,25 @@ public struct SecondaryBarLayoutResult: Equatable, Sendable {
 public enum BarLayoutCalculator {
     public static let topGapBelowMenuBar: Double = 6.0
     public static let screenHorizontalMargin: Double = 12.0
-    public static let horizontalPadding: Double = 10.0
-    public static let verticalPadding: Double = 8.0
-    public static let minSlotWidth: Double = 34.0
+    public static let horizontalPadding: Double = 8.0
+    public static let verticalPadding: Double = 6.0
+    public static let minSlotWidth: Double = 28.0
     public static let maxSlotWidth: Double = 160.0
-    public static let slotHorizontalInset: Double = 12.0
-    public static let slotHeight: Double = 30.0
-    public static let slotGap: Double = 4.0
-    public static let rowGap: Double = 6.0
+    public static let slotHorizontalInset: Double = 4.0
+    public static let fallbackIconSlotWidth: Double = 28.0
+    public static let slotHeight: Double = 28.0
+    public static let slotGap: Double = 2.0
+    public static let rowGap: Double = 4.0
     public static let maxVisibleRows: Int = 3
-    /// 最多展示 3 行时的图标区最大可视高度：3 × 30 + 2 × 6 = 102pt
-    public static let maxIconAreaHeight: Double = 102.0
+    /// 最多展示 3 行时的图标区最大可视高度：3 × 28 + 2 × 4 = 92pt
+    public static let maxIconAreaHeight: Double = 92.0
     public static let maxPanelWidthCap: Double = 560.0
     /// 右侧固定工具区宽度（1px 分隔线 + 间距 +「原位展开」按钮 + 28×28 刷新按钮 + 28×28 设置按钮）
     public static let toolsAreaWidth: Double = 160.0
     public static let emptyCapsuleHeight: Double = 44.0
     public static let emptyCapsulePreferredWidth: Double = 336.0
 
-    /// 计算单个图标槽位宽度：至少 34pt，宽角标项按 `ceil(captureWidth) + 12pt` 自适应
+    /// 计算单个图标槽位宽度：至少 28pt，宽角标项按 `ceil(captureWidth) + 4pt` 紧致自适应
     public static func slotWidth(forCapturedWidth capturedWidth: Double) -> Double {
         let clampedCapture = max(0.0, capturedWidth)
         let adaptive = ceil(clampedCapture) + slotHorizontalInset

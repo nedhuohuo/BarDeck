@@ -281,6 +281,15 @@ final class MenuBarScanner {
                 )
             }
 
+            // 非激活屏若菜单栏当前明确处于自动隐藏态（中位 minY < cgTopY - 2.0），直接跳过，避免必白窗口消耗抓图超时
+            if !desc.isActiveScreen && !screenRawWindows.isEmpty {
+                let sortedYs = screenRawWindows.map { Double($0.bounds.minY) }.sorted()
+                let medianY = sortedYs[sortedYs.count / 2]
+                if medianY < desc.cgTopY - 2.0 {
+                    continue
+                }
+            }
+
             let screenTriggerMinX: Double? = resolveTriggerMinXInBand(
                 windows: screenRawWindows,
                 screenFrame: desc.frame,
@@ -393,7 +402,7 @@ final class MenuBarScanner {
             }
         }
 
-        // 按优先级排序每个 itemKey 的候选窗口：激活无刘海宽屏 > 无刘海宽屏 > 激活屏 > 其余分屏
+        // 候选排序严格将当前已唤出激活屏（isActiveScreen == true）排在绝对第 1 位，再按无刘海宽屏优先排其余可见分屏
         for key in candidatesByKey.keys {
             candidatesByKey[key]?.sort { lhs, rhs in
                 candidatePriorityRank(lhs) < candidatePriorityRank(rhs)
@@ -403,9 +412,9 @@ final class MenuBarScanner {
     }
 
     private func candidatePriorityRank(_ candidate: CaptureWindowCandidate) -> Int {
-        if candidate.isWideNonNotch && candidate.isActiveScreen { return 0 }
-        if candidate.isWideNonNotch { return 1 }
-        if candidate.isActiveScreen { return 2 }
+        if candidate.isActiveScreen && candidate.isWideNonNotch { return 0 }
+        if candidate.isActiveScreen { return 1 }
+        if candidate.isWideNonNotch { return 2 }
         return 3
     }
 
