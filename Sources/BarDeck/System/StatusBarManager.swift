@@ -130,6 +130,21 @@ final class StatusBarManager: NSObject {
         updateTriggerAppearance()
     }
 
+    /// 完成显式整理或同步后，跳过重复预抓钩子直接强制重建并 0pt 吸合幕布（避免二次在屏抓图）
+    func collapseAndSnapCurtainWithoutPreCapture() {
+        if currentMode == .blockedOnboarding {
+            removeCurtainItemIfNeeded()
+            curtainState = .inactive
+            updateTriggerAppearance()
+            return
+        }
+        curtainState = .collapsed
+        postCollapseVerifyTask?.cancel()
+        postCollapseVerifyTask = nil
+        rebuildAndSnapCurtainLeftOfTrigger(runPreCaptureHook: false)
+        updateTriggerAppearance()
+    }
+
     /// 校验隐藏幕布是否紧贴 `triggerItem` 紧左侧（容差 4pt）；若存在夹缝插队或左右反转则自动重建吸合（AC-15）
     func ensureCurtainSnappedLeftOfTrigger() {
         guard currentMode != .blockedOnboarding,
@@ -337,7 +352,10 @@ final class StatusBarManager: NSObject {
     /// 2. 轮换全新 `autosaveName` 并预写 `triggerPreferred + 1.0`；
     /// 3. 先以 `length = 1` 建项让 Control Center 精确锚定在 `triggerItem` 紧左侧；
     /// 4. 等待 `180ms` 完成布局落位后拉长至 `10_000pt`，确保 `curtain.maxX == trigger.minX`（0pt 夹缝）。
-    private func rebuildAndSnapCurtainLeftOfTrigger(explicitTriggerPreferred: Double? = nil) {
+    private func rebuildAndSnapCurtainLeftOfTrigger(
+        explicitTriggerPreferred: Double? = nil,
+        runPreCaptureHook: Bool = true
+    ) {
         curtainSnapTask?.cancel()
         curtainSnapTask = nil
         postCollapseVerifyTask?.cancel()
@@ -400,8 +418,10 @@ final class StatusBarManager: NSObject {
                 return
             }
 
-            // 此时幕布长度仍为 1pt，全部第三方图标均在主屏清晰可见，先静默预抓一帧入纯内存缓存
-            await self.onBeforeCurtainCollapse?()
+            // 此时幕布长度仍为 1pt，全部第三方图标均在主屏清晰可见；若非已完成整理/同步则静默预抓一帧入纯内存缓存
+            if runPreCaptureHook {
+                await self.onBeforeCurtainCollapse?()
+            }
 
             // 预抓返回后再次复检 4 个守卫条件，确认期间未被退出、取消、切展开或重建幕布
             guard !Task.isCancelled,

@@ -112,6 +112,210 @@ final class IconCaptureService {
         return await task.value
     }
 
+    /// 多屏互补单飞抓图：
+    /// 对每个 `item` 按「无刘海宽屏 > 激活屏 > 其他分屏」候选列表依次单帧抓图，拿到首个非空白有效帧即短路返回。
+    func captureItemsAcrossScreens(
+        items: [ScannedMenuBarItem],
+        candidatesByKey: [String: [CaptureWindowCandidate]],
+        geometry: ScreenMenuBarGeometry,
+        allowCursorReveal: Bool = true,
+        batchTimeoutMs: Int = 900
+    ) async -> [String: CapturedMenuBarIcon]? {
+        while let previousTask = inFlightCaptureTask {
+            captureGeneration &+= 1
+            previousTask.cancel()
+            _ = await previousTask.value
+        }
+
+        guard !Task.isCancelled else {
+            return nil
+        }
+        guard permissionService.isScreenRecordingGranted() else {
+            cache.removeAll()
+            return [:]
+        }
+        guard !items.isEmpty else {
+            return [:]
+        }
+
+        let leftmostMinX = Self.leftmostDisplayMinX()
+        // 为每个 item 整理过滤掉离屏项后的有序候选列表
+        var filteredCandidatesByKey: [String: [CaptureWindowCandidate]] = [:]
+        for item in items {
+            let externalCandidates = (candidatesByKey[item.itemKey] ?? [])
+                .filter { Double($0.bounds.maxX) > leftmostMinX }
+            var combined = externalCandidates
+            if Double(item.bounds.maxX) > leftmostMinX,
+               !combined.contains(where: { $0.windowID == item.windowID }) {
+                combined.append(
+                    CaptureWindowCandidate(
+                        windowID: item.windowID,
+                        bounds: item.bounds,
+                        backingScaleFactor: geometry.backingScaleFactor,
+                        isWideNonNotch: geometry.notchRangeX == nil,
+                        isActiveScreen: true
+                    )
+                )
+            }
+            if !combined.isEmpty {
+                filteredCandidatesByKey[item.itemKey] = combined
+            }
+        }
+
+        guard !filteredCandidatesByKey.isEmpty else {
+            return [:]
+        }
+
+        captureGeneration &+= 1
+        let myGeneration = captureGeneration
+        inFlightTaskToken &+= 1
+        let myToken = inFlightTaskToken
+
+        let task = Task<[String: CapturedMenuBarIcon]?, Never> { @MainActor [weak self] in
+            guard let self else { return nil }
+            defer {
+                if self.inFlightTaskToken == myToken {
+                    self.inFlightCaptureTask = nil
+                }
+            }
+            return await self.performMultiScreenSingleFlightCapture(
+                items: items,
+                candidatesByKey: filteredCandidatesByKey,
+                geometry: geometry,
+                generation: myGeneration,
+                allowCursorReveal: allowCursorReveal,
+                batchTimeoutMs: batchTimeoutMs
+            )
+        }
+        inFlightCaptureTask = task
+        return await task.value
+    }
+
+    private func performMultiScreenSingleFlightCapture(
+        items: [ScannedMenuBarItem],
+        candidatesByKey: [String: [CaptureWindowCandidate]],
+        geometry: ScreenMenuBarGeometry,
+        generation: UInt64,
+        allowCursorReveal: Bool,
+        batchTimeoutMs: Int
+    ) async -> [String: CapturedMenuBarIcon]? {
+        guard !Task.isCancelled, generation == captureGeneration else {
+            return nil
+        }
+
+        let revealToken: MenuBarRevealToken
+        if allowCursorReveal {
+            revealToken = await permissionService.ensureMenuBarRevealedIfNeeded(geometry: geometry, timeoutMs: 350)
+        } else {
+            revealToken = MenuBarRevealToken(didMoveCursor: false, savedCursorLocation: nil)
+        }
+        defer {
+            permissionService.restoreCursor(from: revealToken)
+        }
+
+        guard !Task.isCancelled, generation == captureGeneration else {
+            return nil
+        }
+
+        let shareableWindows: [UInt32: SCWindow]
+        do {
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+            var windowMap: [UInt32: SCWindow] = [:]
+            for scWin in content.windows {
+                windowMap[scWin.windowID] = scWin
+            }
+            shareableWindows = windowMap
+        } catch {
+            let nsError = error as NSError
+            NSLog(
+                "BarDeck SCShareableContent failed: domain=%@ code=%ld desc=%@",
+                nsError.domain,
+                nsError.code,
+                nsError.localizedDescription
+            )
+            if Self.isPermissionError(error) {
+                onPermissionDenied?()
+            }
+            return Task.isCancelled ? nil : [:]
+        }
+
+        guard !Task.isCancelled, generation == captureGeneration else {
+            return nil
+        }
+
+        var capturedResults: [String: CapturedMenuBarIcon] = [:]
+        var hitPermissionError = false
+        let effectiveTimeoutSeconds = Double(max(100, batchTimeoutMs)) / 1000.0
+        let batchDeadline = Date().addingTimeInterval(effectiveTimeoutSeconds)
+
+        await withTaskGroup(of: SingleFrameCaptureOutcome.self) { group in
+            for item in items {
+                guard let candidates = candidatesByKey[item.itemKey], !candidates.isEmpty else { continue }
+                let itemKey = item.itemKey
+                let candidatePairs: [(candidate: CaptureWindowCandidate, scWindow: SCWindow)] = candidates.compactMap { cand in
+                    guard let win = shareableWindows[cand.windowID] else { return nil }
+                    return (cand, win)
+                }
+                guard !candidatePairs.isEmpty else { continue }
+
+                group.addTask {
+                    var lastOutcome = SingleFrameCaptureOutcome(
+                        icon: CapturedMenuBarIcon(
+                            itemKey: itemKey,
+                            image: nil,
+                            logicalWidth: Double(item.bounds.width),
+                            logicalHeight: Double(item.bounds.height),
+                            state: .blankFallback
+                        ),
+                        isPermissionDeniedError: false
+                    )
+                    for pair in candidatePairs {
+                        if Task.isCancelled { break }
+                        let outcome = await Self.captureSingleIconWithTimeout(
+                            itemKey: itemKey,
+                            scWindow: pair.scWindow,
+                            logicalWidth: Double(pair.candidate.bounds.width),
+                            logicalHeight: Double(pair.candidate.bounds.height),
+                            scale: max(1.0, pair.candidate.backingScaleFactor),
+                            timeoutNs: Self.singleFrameTimeoutNs
+                        )
+                        if outcome.isPermissionDeniedError {
+                            return outcome
+                        }
+                        if outcome.icon.state == .valid, outcome.icon.image != nil {
+                            // 命中首个有效非空白帧即短路返回
+                            return outcome
+                        }
+                        lastOutcome = outcome
+                    }
+                    return lastOutcome
+                }
+            }
+
+            for await outcome in group {
+                if outcome.isPermissionDeniedError {
+                    hitPermissionError = true
+                }
+                if outcome.icon.state == .valid, outcome.icon.image != nil {
+                    capturedResults[outcome.icon.itemKey] = outcome.icon
+                }
+                if Task.isCancelled || Date() >= batchDeadline {
+                    group.cancelAll()
+                    break
+                }
+            }
+        }
+
+        if hitPermissionError {
+            onPermissionDenied?()
+        }
+
+        guard !Task.isCancelled, generation == captureGeneration else {
+            return nil
+        }
+        return capturedResults
+    }
+
     /// 方案 A 纯内存缓存合并：
     /// - 仅写入 `state == .valid && image != nil` 的有效新帧，绝不用 `.blankFallback` 覆盖既有有效帧；
     /// - 仅保留 `retainingKeys` 集合内的在线/已知项，防止卸载或离线项长期占内存。

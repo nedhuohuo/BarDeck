@@ -21,6 +21,10 @@ final class BarDeckController: ObservableObject {
     @Published private(set) var isInPlaceExpanded: Bool = false
     /// 手动刷新二级悬浮栏图标互斥态（禁用重复点击刷新按钮）
     @Published private(set) var isRefreshingSecondaryIcons: Bool = false
+    /// 显式手工「整理顶部常驻」态（展开幕布且不自动收起，等待用户点「完成并锁定」或关闭设置窗）
+    @Published private(set) var isOrganizingTopBar: Bool = false
+    /// 设置页「立即同步」互斥态
+    @Published private(set) var isSyncingMenuBar: Bool = false
     @Published var isSpacingSupported: Bool
     @Published var customSpacingValuesSummary: String?
     @Published var showSpacingNoticeBanner: Bool = false
@@ -32,6 +36,7 @@ final class BarDeckController: ObservableObject {
     @Published var resetFeedbackError: String?
 
     let configStore: ConfigStore
+    let iconDiskCache: IconDiskCache
     let spacingManager: SpacingManager
     let loginItemManager: LoginItemManager
     let permissionService: PermissionService
@@ -53,8 +58,16 @@ final class BarDeckController: ObservableObject {
     private var inPlaceCollapseTaskToken: UInt64 = 0
     private var manualRefreshTask: Task<Void, Never>?
     private var manualRefreshTaskToken: UInt64 = 0
+    private var organizeFinishTask: Task<Void, Never>?
+    private var syncMenuBarTask: Task<Void, Never>?
     private var activeClickForwardTask: Task<Void, Never>?
     private var logoutCheckTask: Task<Void, Never>?
+
+    private var themeChangeObserver: NSObjectProtocol?
+    private var themeReloadDebounceTask: Task<Void, Never>?
+    private var appLaunchObserver: NSObjectProtocol?
+    private var appTerminateObserver: NSObjectProtocol?
+    private var appLifecycleDebounceTask: Task<Void, Never>?
 
     private var inPlaceCollapseMouseMonitor: Any?
     private var inPlaceCollapseLocalMouseMonitor: Any?
@@ -82,6 +95,7 @@ final class BarDeckController: ObservableObject {
 
     init(
         configStore: ConfigStore = ConfigStore(),
+        iconDiskCache: IconDiskCache = IconDiskCache(),
         spacingManager: SpacingManager = SpacingManager(),
         loginItemManager: LoginItemManager = LoginItemManager(),
         permissionService: PermissionService? = nil,
@@ -97,6 +111,7 @@ final class BarDeckController: ObservableObject {
         let resolvedHoverMonitor = hoverMonitor ?? HoverMonitor()
 
         self.configStore = configStore
+        self.iconDiskCache = iconDiskCache
         self.spacingManager = spacingManager
         self.loginItemManager = loginItemManager
         self.permissionService = resolvedPermissionService
@@ -122,8 +137,10 @@ final class BarDeckController: ObservableObject {
 
         let snapshot = resolvedPermissionService.currentSnapshot()
         let ownBundleID = Bundle.main.bundleIdentifier ?? "com.bardeck.app"
+        // 清理历史 com.bardeck.* 与临时 unattributed::wid::* 脏记录
         let cleanedItems = loadOutcome.document.items.filter {
             !SectionReconciler.isDirtyBarDeckConfigKey($0.itemKey, ownBundleID: ownBundleID)
+                && !SectionReconciler.isEphemeralUnattributedKey($0.itemKey)
         }
         self.preferences = prefs
         self.persistedConfigs = cleanedItems
@@ -139,12 +156,16 @@ final class BarDeckController: ObservableObject {
         if cleanedItems.count != loadOutcome.document.items.count {
             saveConfigSilently()
         }
+        if snapshot.operationalMode == .full {
+            preloadIconsFromDiskCache()
+        }
     }
 
     // MARK: - 生命周期启动与安全退出
 
     func start() {
         syncPermissionsAndRuntimeState()
+        installSystemEnvironmentObservers()
 
         if let hotkey = preferences.toggleHotkey {
             let registered = hotkeyService.register(combo: hotkey)
@@ -161,7 +182,7 @@ final class BarDeckController: ObservableObject {
         }
     }
 
-    /// 退出前强制同步取消全部在途任务、释放全部分隔符与后台监听（AC-13 安全红线）
+    /// 退出前强制同步取消全部在途任务、释放全部分隔符与后台监听（AC-13 安全红线；正常退出保留磁盘缓存供冷启动秒开）
     func prepareForTermination() {
         isTerminating = true
 
@@ -175,12 +196,23 @@ final class BarDeckController: ObservableObject {
         inPlaceCollapseCaptureTask = nil
         manualRefreshTask?.cancel()
         manualRefreshTask = nil
+        organizeFinishTask?.cancel()
+        organizeFinishTask = nil
+        syncMenuBarTask?.cancel()
+        syncMenuBarTask = nil
+        themeReloadDebounceTask?.cancel()
+        themeReloadDebounceTask = nil
+        appLifecycleDebounceTask?.cancel()
+        appLifecycleDebounceTask = nil
         isRefreshingSecondaryIcons = false
+        isOrganizingTopBar = false
+        isSyncingMenuBar = false
         activeClickForwardTask?.cancel()
         activeClickForwardTask = nil
         logoutCheckTask?.cancel()
         logoutCheckTask = nil
 
+        removeSystemEnvironmentObservers()
         permissionService.stopOnboardingPolling()
         removeInPlaceAutoCollapseMonitors()
         hoverMonitor.stopMonitoring()
@@ -208,15 +240,21 @@ final class BarDeckController: ObservableObject {
         permissionSnapshot = snapshot
         operationalMode = snapshot.operationalMode
 
-        // 撤销辅助功能时必须彻底移除原位展开监听、临时 Esc 热键与腾位引导状态
+        // 撤销辅助功能时必须彻底移除原位展开监听、临时 Esc 热键、整理态与腾位引导状态
         if operationalMode == .blockedOnboarding {
             activeClickForwardTask?.cancel()
             activeClickForwardTask = nil
+            organizeFinishTask?.cancel()
+            organizeFinishTask = nil
+            syncMenuBarTask?.cancel()
+            syncMenuBarTask = nil
+            isOrganizingTopBar = false
+            isSyncingMenuBar = false
             promoteToVisibleItem = nil
             removeInPlaceAutoCollapseMonitors()
         }
 
-        // 若屏幕录制权限在运行期被撤销（含月度复审拒绝），无条件取消在途抓图与悬浮条任务、清空内存缓存并平滑降级
+        // 若屏幕录制或辅助功能权限被撤销（含月度复审拒绝），立即清空内存与磁盘缓存并平滑降级
         if operationalMode != .full {
             inPlaceCollapseCaptureTask?.cancel()
             inPlaceCollapseCaptureTask = nil
@@ -226,6 +264,9 @@ final class BarDeckController: ObservableObject {
             closeSecondaryBar(animated: false)
             iconCaptureService.clearCache()
             capturedIconsByKey.removeAll()
+            iconDiskCache.clearAll()
+        } else if previousMode != .full {
+            preloadIconsFromDiskCache()
         }
 
         statusBarManager.configure(
@@ -257,6 +298,11 @@ final class BarDeckController: ObservableObject {
         guard !isTerminating else { return }
         syncPermissionsAndRuntimeState()
 
+        // 若正处于「整理顶部常驻」态，忽略常规呼出切换，由用户点「完成并锁定」结束整理
+        if isOrganizingTopBar {
+            return
+        }
+
         // 若「移到顶部常驻」引导浮层正处于打开态，先同步关闭并归位幕布，防止后续 openSecondaryBar 自锁
         if promoteToVisibleItem != nil {
             cancelPromoteToVisible(captureBeforeCollapse: false)
@@ -278,7 +324,7 @@ final class BarDeckController: ObservableObject {
     }
 
     func toggleInPlaceExpand() {
-        guard !isTerminating else { return }
+        guard !isTerminating, !isOrganizingTopBar else { return }
         syncPermissionsAndRuntimeState()
         guard operationalMode != .blockedOnboarding else {
             openOnboardingWindow()
@@ -341,10 +387,11 @@ final class BarDeckController: ObservableObject {
                 if self.inPlaceCollapseTaskToken == myToken {
                     self.inPlaceCollapseCaptureTask = nil
                 }
-                // 权限降级或中途取消时，若无新的展开/引导意图则保底合上幕布，杜绝永久卡死在 .expanded
+                // 权限降级或中途取消时，若无新的展开/引导/整理意图则保底合上幕布，杜绝永久卡死在 .expanded
                 if !didCollapse,
                    !self.isTerminating,
                    self.operationalMode != .blockedOnboarding,
+                   !self.isOrganizingTopBar,
                    self.promoteToVisibleItem == nil,
                    self.inPlaceCollapseMouseMonitor == nil,
                    self.statusBarManager.curtainState == .expanded {
@@ -354,19 +401,16 @@ final class BarDeckController: ObservableObject {
 
             if let geometry = self.currentActiveGeometry() {
                 await self.performMenuBarScanAsync(capturePreviewIcons: false, skipCurtainSnapCheck: true)
-                guard !self.isTerminating, !Task.isCancelled, self.isInPlaceExpanded else { return }
+                guard !self.isTerminating, !Task.isCancelled, self.isInPlaceExpanded, !self.isOrganizingTopBar else { return }
                 let targets = self.secondaryItems + self.hiddenItems
-                if let captured = await self.iconCaptureService.captureSecondaryItems(
-                    targets,
+                await self.captureAcrossScreensAndMerge(
+                    targets: targets,
                     geometry: geometry,
                     allowCursorReveal: false,
                     batchTimeoutMs: 350
-                ) {
-                    guard !self.isTerminating, !Task.isCancelled else { return }
-                    self.mergeCapturedIconsIntoMemory(captured)
-                }
+                )
             }
-            guard !self.isTerminating, !Task.isCancelled, self.isInPlaceExpanded else { return }
+            guard !self.isTerminating, !Task.isCancelled, self.isInPlaceExpanded, !self.isOrganizingTopBar else { return }
             self.setCurtainStateAndSync(.collapsed)
             didCollapse = true
         }
@@ -419,23 +463,30 @@ final class BarDeckController: ObservableObject {
         }
 
         // 每次扫描同步核验隐藏幕布是否紧贴 triggerItem 紧左侧（AC-15 插队自愈；预抓钩子内跳过以防重入）
-        if !skipCurtainSnapCheck {
+        if !skipCurtainSnapCheck && !isOrganizingTopBar {
             statusBarManager.ensureCurtainSnappedLeftOfTrigger()
         }
 
         let ownWindowIDsBefore = statusBarManager.ownWindowIDs()
         let ownFramesBefore = statusBarManager.ownStatusItemFramesInCG()
         let ownBundleID = Bundle.main.bundleIdentifier ?? "com.bardeck.app"
+        let activeTriggerFrame = statusBarManager.triggerWindowFrameInAppKit()
+        let activeScreenFrame: CGRect? = activeTriggerFrame.flatMap {
+            permissionService.screen(containingAppKitPoint: CGPoint(x: $0.midX, y: $0.midY))?.frame
+        } ?? NSScreen.main?.frame
 
         let scanOutput = await scanner.scanAsync(
             accessibilityTrusted: permissionSnapshot.accessibilityTrusted,
+            activeTriggerFrame: activeTriggerFrame,
+            activeScreenFrame: activeScreenFrame,
             ownWindowIDs: ownWindowIDsBefore,
             ownFramesInCG: ownFramesBefore,
             ownBundleID: ownBundleID
         )
         guard !isTerminating, !Task.isCancelled else { return }
 
-        guard let latestTriggerMinX = statusBarManager.triggerMinXInCG() else {
+        // 多屏统一真相源：reconcile 必须使用主屏基准 primaryTriggerMinX，绝不拿外接屏触发坐标比主屏图标
+        guard let primaryTriggerMinX = scanOutput.primaryTriggerMinX else {
             return
         }
         let ownWindowIDs = ownWindowIDsBefore.union(statusBarManager.ownWindowIDs())
@@ -443,7 +494,7 @@ final class BarDeckController: ObservableObject {
         let reconciled = SectionReconciler.reconcile(
             scanned: scanOutput.items,
             persisted: persistedConfigs,
-            triggerMinX: latestTriggerMinX,
+            triggerMinX: primaryTriggerMinX,
             ownWindowIDs: ownWindowIDs,
             ownBundleID: ownBundleID,
             ownFramesInCG: ownFramesInCG,
@@ -458,58 +509,49 @@ final class BarDeckController: ObservableObject {
         persistedConfigs = reconciled.updatedPersistedConfigs
         saveConfigSilently()
 
-        // 按最新已知 key 集合修剪内存缓存，避免已卸载离线项长期占用内存
-        pruneCapturedIconCache()
+        // 按最新已知 key 集合同步修剪内存与磁盘缓存，避免已卸载离线项长期占用空间
+        pruneCapturedIconCache(alsoPruneDisk: true)
 
         if capturePreviewIcons && operationalMode == .full && settingsWindowController?.window?.isVisible == true {
             let previewTargets = reconciled.secondaryItems + reconciled.hiddenItems
             previewCaptureTask?.cancel()
             previewCaptureTask = Task { @MainActor [weak self] in
                 guard let self else { return }
-                let captured = await self.iconCaptureService.captureSecondaryItems(
-                    previewTargets,
+                await self.captureAcrossScreensAndMerge(
+                    targets: previewTargets,
                     geometry: geometry,
-                    allowCursorReveal: false
+                    allowCursorReveal: false,
+                    batchTimeoutMs: 600
                 )
-                guard !self.isTerminating,
-                      !Task.isCancelled,
-                      self.settingsWindowController?.window?.isVisible == true,
-                      let captured else {
-                    return
-                }
-                self.mergeCapturedIconsIntoMemory(captured)
             }
         }
     }
 
-    // MARK: - 方案 A：在屏静默预抓、0ms 内存呼出与手动刷新
+    // MARK: - 方案 A & 多屏互补抓图、0ms 呼出、显式整理与立即同步
 
     /// `StatusBarManager.onBeforeCurtainCollapse` 钩子：幕布落位 length=1 期间静默抓取所有在屏收纳项（上限 450ms）
     private func performPreCollapseOnScreenCapture() async {
-        guard !isTerminating, operationalMode == .full, let geometry = currentActiveGeometry() else {
+        guard !isTerminating, operationalMode == .full, !isOrganizingTopBar, let geometry = currentActiveGeometry() else {
             return
         }
         await performMenuBarScanAsync(capturePreviewIcons: false, skipCurtainSnapCheck: true)
-        guard !isTerminating, !Task.isCancelled, operationalMode == .full else {
+        guard !isTerminating, !Task.isCancelled, operationalMode == .full, !isOrganizingTopBar else {
             return
         }
         let targets = secondaryItems + hiddenItems
         guard !targets.isEmpty else { return }
-        if let captured = await iconCaptureService.captureSecondaryItems(
-            targets,
+        await captureAcrossScreensAndMerge(
+            targets: targets,
             geometry: geometry,
             allowCursorReveal: true,
             batchTimeoutMs: 450
-        ) {
-            guard !isTerminating, !Task.isCancelled, operationalMode == .full else { return }
-            mergeCapturedIconsIntoMemory(captured)
-        }
+        )
     }
 
     /// 方案 A 呼出二级悬浮条：
-    /// 彻底移除 1.5s 周期抓图，不对离屏项发起必败抓图；完成快速扫描刷新 `axTitle`/归属后，直接用进程内存缓存 0ms 零闪烁弹出。
+    /// 彻底移除 1.5s 周期抓图，不对离屏项发起必败抓图；完成快速扫描刷新 `axTitle`/归属后，直接用内存/磁盘缓存 0ms 零闪烁弹出。
     func openSecondaryBar(activateKeyboardFocus: Bool = false) {
-        guard !isTerminating else { return }
+        guard !isTerminating, !isOrganizingTopBar else { return }
         guard operationalMode == .full else {
             handlePrimaryToggle(activateKeyboardFocus: activateKeyboardFocus)
             return
@@ -528,11 +570,12 @@ final class BarDeckController: ObservableObject {
             guard let self else { return }
             var didCollapseFromInPlace = false
             defer {
-                // 若从原位展开切换呼出悬浮条期间被取消/降级，且无新的展开或引导意图，保底合上幕布不卡死
+                // 若从原位展开切换呼出悬浮条期间被取消/降级，且无新的展开/引导/整理意图，保底合上幕布不卡死
                 if wasInPlaceExpanded,
                    !didCollapseFromInPlace,
                    !self.isTerminating,
                    self.operationalMode != .blockedOnboarding,
+                   !self.isOrganizingTopBar,
                    self.promoteToVisibleItem == nil,
                    self.inPlaceCollapseMouseMonitor == nil,
                    self.statusBarManager.curtainState == .expanded {
@@ -546,15 +589,12 @@ final class BarDeckController: ObservableObject {
                 guard !self.isTerminating, !Task.isCancelled else { return }
                 if self.operationalMode == .full, let geometry = self.currentActiveGeometry() {
                     let targets = self.secondaryItems + self.hiddenItems
-                    if let captured = await self.iconCaptureService.captureSecondaryItems(
-                        targets,
+                    await self.captureAcrossScreensAndMerge(
+                        targets: targets,
                         geometry: geometry,
                         allowCursorReveal: false,
                         batchTimeoutMs: 350
-                    ) {
-                        guard !self.isTerminating, !Task.isCancelled else { return }
-                        self.mergeCapturedIconsIntoMemory(captured)
-                    }
+                    )
                 }
                 guard !self.isTerminating, !Task.isCancelled else { return }
                 self.collapseInPlaceExpand(captureBeforeCollapse: false)
@@ -563,16 +603,18 @@ final class BarDeckController: ObservableObject {
                 await self.performMenuBarScanAsync(capturePreviewIcons: false)
             }
 
-            // 异步扫描返回后统一复检全部互斥条件，杜绝与原位展开、引导 Sheet、权限撤销或退出态冲突
+            // 异步扫描返回后统一复检全部互斥条件，杜绝与原位展开、整理态、引导 Sheet、权限撤销或退出态冲突
             guard !self.isTerminating,
                   !Task.isCancelled,
                   !self.isInPlaceExpanded,
+                  !self.isOrganizingTopBar,
                   self.promoteToVisibleItem == nil else {
                 return
             }
             self.syncPermissionsAndRuntimeState()
             guard self.operationalMode == .full,
                   !self.isInPlaceExpanded,
+                  !self.isOrganizingTopBar,
                   self.promoteToVisibleItem == nil,
                   !self.isTerminating else {
                 return
@@ -604,24 +646,23 @@ final class BarDeckController: ObservableObject {
             let leftmostMinX = IconCaptureService.leftmostDisplayMinX()
             let onScreenSecondary = self.secondaryItems.filter { Double($0.bounds.maxX) > leftmostMinX }
             if !onScreenSecondary.isEmpty {
-                let captured = await self.iconCaptureService.captureSecondaryItems(
-                    onScreenSecondary,
+                await self.captureAcrossScreensAndMerge(
+                    targets: onScreenSecondary,
                     geometry: geometry,
-                    allowCursorReveal: false
+                    allowCursorReveal: false,
+                    batchTimeoutMs: 450
                 )
                 guard !self.isTerminating, !Task.isCancelled, self.isSecondaryBarOpen else { return }
-                if let captured, !captured.isEmpty {
-                    self.mergeCapturedIconsIntoMemory(captured)
-                    self.updateSecondaryBarLayoutAndView()
-                }
+                self.updateSecondaryBarLayoutAndView()
             }
         }
     }
 
-    /// 手动点击二级悬浮条「刷新」按钮：短暂展开顶部幕布 160ms → 并发抓图合并入内存缓存 → `defer` 保底恢复收起并刷新悬浮条
+    /// 手动点击二级悬浮条「刷新」按钮：短暂展开顶部幕布 160ms → 多屏互补并发抓图并落盘 → `defer` 保底恢复收起并刷新悬浮条
     func refreshSecondaryBarIconsInPlace() {
         guard !isTerminating,
               operationalMode == .full,
+              !isOrganizingTopBar,
               !isRefreshingSecondaryIcons else {
             return
         }
@@ -648,6 +689,7 @@ final class BarDeckController: ObservableObject {
                    !didRestoreCurtain,
                    !self.isTerminating,
                    self.operationalMode != .blockedOnboarding,
+                   !self.isOrganizingTopBar,
                    self.promoteToVisibleItem == nil,
                    self.inPlaceCollapseMouseMonitor == nil,
                    self.statusBarManager.curtainState == .expanded {
@@ -666,42 +708,346 @@ final class BarDeckController: ObservableObject {
                 return
             }
 
-            guard !self.isTerminating, !Task.isCancelled, self.operationalMode == .full else {
+            guard !self.isTerminating, !Task.isCancelled, self.operationalMode == .full, !self.isOrganizingTopBar else {
                 return
             }
 
             await self.performMenuBarScanAsync(capturePreviewIcons: false, skipCurtainSnapCheck: true)
-            guard !self.isTerminating, !Task.isCancelled, self.operationalMode == .full else {
+            guard !self.isTerminating, !Task.isCancelled, self.operationalMode == .full, !self.isOrganizingTopBar else {
                 return
             }
 
             if let geometry = self.currentActiveGeometry() {
                 let targets = self.secondaryItems + self.hiddenItems
-                if let captured = await self.iconCaptureService.captureSecondaryItems(
-                    targets,
+                await self.captureAcrossScreensAndMerge(
+                    targets: targets,
                     geometry: geometry,
-                    allowCursorReveal: true
-                ) {
-                    guard !self.isTerminating, !Task.isCancelled, self.operationalMode == .full else {
-                        return
-                    }
-                    self.mergeCapturedIconsIntoMemory(captured)
-                }
+                    allowCursorReveal: true,
+                    batchTimeoutMs: 900
+                )
             }
 
             if self.isSecondaryBarOpen {
                 self.updateSecondaryBarLayoutAndView()
             }
 
-            // 若期间未被退出、撤权且用户未主动进入原位展开或移到顶部常驻引导，则恢复幕布收起态
+            // 若期间未被退出、撤权且用户未主动进入原位展开、整理态或移到顶部常驻引导，则恢复幕布收起态
             if !self.isTerminating,
                !Task.isCancelled,
                self.operationalMode == .full,
+               !self.isOrganizingTopBar,
                self.inPlaceCollapseMouseMonitor == nil,
                self.promoteToVisibleItem == nil {
                 self.setCurtainStateAndSync(.collapsed)
                 didRestoreCurtain = true
             }
+        }
+    }
+
+    /// 显式进入「整理顶部常驻」模式：先置互斥状态再取消在途任务，展开幕布且不挂自动收起监听，供用户多次 ⌘ + 拖拽
+    func beginOrganizeTopBar() {
+        guard !isTerminating, operationalMode != .blockedOnboarding, !isOrganizingTopBar else {
+            return
+        }
+        isOrganizingTopBar = true
+        promoteToVisibleItem = nil
+        closeSecondaryBar(animated: false)
+        removeInPlaceAutoCollapseMonitors()
+        inPlaceCollapseCaptureTask?.cancel()
+        inPlaceCollapseCaptureTask = nil
+        manualRefreshTask?.cancel()
+        manualRefreshTask = nil
+        isRefreshingSecondaryIcons = false
+        syncMenuBarTask?.cancel()
+        syncMenuBarTask = nil
+        isSyncingMenuBar = false
+        organizeFinishTask?.cancel()
+        organizeFinishTask = nil
+        setCurtainStateAndSync(.expanded)
+    }
+
+    /// 完成显式顶部整理：在屏基准扫描 → 跨屏互补抓图并持久化缓存 → 跳过重复预抓直接 0pt 吸合幕布
+    func finishOrganizeTopBar() {
+        guard isOrganizingTopBar, !isTerminating, organizeFinishTask == nil else {
+            return
+        }
+        organizeFinishTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            var didSnapCurtain = false
+            defer {
+                self.organizeFinishTask = nil
+                self.isOrganizingTopBar = false
+                if !didSnapCurtain,
+                   !self.isTerminating,
+                   self.operationalMode != .blockedOnboarding,
+                   self.promoteToVisibleItem == nil,
+                   self.inPlaceCollapseMouseMonitor == nil,
+                   self.statusBarManager.curtainState == .expanded {
+                    self.statusBarManager.collapseAndSnapCurtainWithoutPreCapture()
+                    self.syncInPlaceExpandedFlag()
+                }
+            }
+
+            await self.performMenuBarScanAsync(capturePreviewIcons: false, skipCurtainSnapCheck: true)
+            guard !self.isTerminating, !Task.isCancelled else { return }
+
+            if self.operationalMode == .full, let geometry = self.currentActiveGeometry() {
+                let targets = self.secondaryItems + self.hiddenItems
+                await self.captureAcrossScreensAndMerge(
+                    targets: targets,
+                    geometry: geometry,
+                    allowCursorReveal: true,
+                    batchTimeoutMs: 900
+                )
+            }
+            guard !self.isTerminating, !Task.isCancelled else { return }
+
+            self.isOrganizingTopBar = false
+            if self.operationalMode != .blockedOnboarding {
+                self.statusBarManager.collapseAndSnapCurtainWithoutPreCapture()
+                self.syncInPlaceExpandedFlag()
+                didSnapCurtain = true
+            }
+            self.saveConfigSilently()
+        }
+    }
+
+    /// 取消显式顶部整理：退出整理态并同步收起幕布
+    func cancelOrganizeTopBar() {
+        organizeFinishTask?.cancel()
+        organizeFinishTask = nil
+        isOrganizingTopBar = false
+        if !isTerminating && operationalMode != .blockedOnboarding {
+            collapseInPlaceExpand(captureBeforeCollapse: false)
+        }
+    }
+
+    /// 设置页「立即同步」：整理态下直接完成并锁定；双权限收起态下短展开 160ms → 基准扫描 + 跨屏抓图落盘 → 0pt 吸合收起
+    func syncMenuBarNow() {
+        guard !isTerminating else { return }
+        if isOrganizingTopBar {
+            finishOrganizeTopBar()
+            return
+        }
+        guard !isSyncingMenuBar else { return }
+
+        isSyncingMenuBar = true
+        syncMenuBarTask?.cancel()
+        syncMenuBarTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            var didExpandForSync = false
+            var didRestoreCurtain = false
+            defer {
+                self.syncMenuBarTask = nil
+                self.isSyncingMenuBar = false
+                if didExpandForSync,
+                   !didRestoreCurtain,
+                   !self.isTerminating,
+                   self.operationalMode != .blockedOnboarding,
+                   !self.isOrganizingTopBar,
+                   self.promoteToVisibleItem == nil,
+                   self.inPlaceCollapseMouseMonitor == nil,
+                   self.statusBarManager.curtainState == .expanded {
+                    self.statusBarManager.collapseAndSnapCurtainWithoutPreCapture()
+                    self.syncInPlaceExpandedFlag()
+                }
+            }
+
+            self.syncPermissionsAndRuntimeState()
+            if self.operationalMode == .full && !self.isInPlaceExpanded {
+                self.statusBarManager.setCurtainState(.expanded)
+                didExpandForSync = true
+                do {
+                    try await Task.sleep(nanoseconds: 160_000_000)
+                } catch {
+                    return
+                }
+                guard !self.isTerminating, !Task.isCancelled, self.operationalMode == .full, !self.isOrganizingTopBar else {
+                    return
+                }
+                await self.performMenuBarScanAsync(capturePreviewIcons: false, skipCurtainSnapCheck: true)
+                guard !self.isTerminating, !Task.isCancelled, self.operationalMode == .full, !self.isOrganizingTopBar else {
+                    return
+                }
+                if let geometry = self.currentActiveGeometry() {
+                    let targets = self.secondaryItems + self.hiddenItems
+                    await self.captureAcrossScreensAndMerge(
+                        targets: targets,
+                        geometry: geometry,
+                        allowCursorReveal: true,
+                        batchTimeoutMs: 900
+                    )
+                }
+                if !self.isTerminating,
+                   !Task.isCancelled,
+                   self.operationalMode == .full,
+                   !self.isOrganizingTopBar,
+                   self.promoteToVisibleItem == nil,
+                   self.inPlaceCollapseMouseMonitor == nil {
+                    self.statusBarManager.collapseAndSnapCurtainWithoutPreCapture()
+                    self.syncInPlaceExpandedFlag()
+                    didRestoreCurtain = true
+                }
+            } else {
+                await self.performMenuBarScanAsync(
+                    capturePreviewIcons: false,
+                    skipCurtainSnapCheck: self.isInPlaceExpanded
+                )
+            }
+        }
+    }
+
+    private func captureAcrossScreensAndMerge(
+        targets: [ScannedMenuBarItem],
+        geometry: ScreenMenuBarGeometry,
+        allowCursorReveal: Bool,
+        batchTimeoutMs: Int
+    ) async {
+        guard !targets.isEmpty, !isTerminating, !Task.isCancelled, operationalMode == .full else {
+            return
+        }
+        let triggerFrame = statusBarManager.triggerWindowFrameInAppKit()
+        let activeScreen = triggerFrame.flatMap {
+            permissionService.screen(containingAppKitPoint: CGPoint(x: $0.midX, y: $0.midY))
+        } ?? NSScreen.main
+        let candidatesByKey = scanner.findCaptureCandidatesAcrossScreens(
+            for: targets,
+            activeScreen: activeScreen,
+            activeTriggerFrame: triggerFrame,
+            ownWindowIDs: statusBarManager.ownWindowIDs(),
+            ownFramesInCG: statusBarManager.ownStatusItemFramesInCG(),
+            ownBundleID: Bundle.main.bundleIdentifier ?? "com.bardeck.app"
+        )
+        if let captured = await iconCaptureService.captureItemsAcrossScreens(
+            items: targets,
+            candidatesByKey: candidatesByKey,
+            geometry: geometry,
+            allowCursorReveal: allowCursorReveal,
+            batchTimeoutMs: batchTimeoutMs
+        ) {
+            guard !isTerminating, !Task.isCancelled, operationalMode == .full else { return }
+            mergeCapturedIconsIntoMemory(captured)
+        }
+    }
+
+    private func currentAppearanceVariant() -> IconAppearanceVariant {
+        let match = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua])
+        return match == .darkAqua ? .dark : .light
+    }
+
+    /// 冷启动或系统深浅色切换时，从本地磁盘缓存秒级装载对应外观分槽图标
+    private func preloadIconsFromDiskCache() {
+        let appearance = currentAppearanceVariant()
+        let diskPayloads = iconDiskCache.loadAll(for: appearance)
+        var restored: [String: CapturedMenuBarIcon] = [:]
+        restored.reserveCapacity(diskPayloads.count)
+        for (itemKey, payload) in diskPayloads {
+            restored[itemKey] = CapturedMenuBarIcon(
+                itemKey: itemKey,
+                image: payload.image,
+                logicalWidth: payload.logicalWidth,
+                logicalHeight: payload.logicalHeight,
+                state: .valid
+            )
+        }
+        let validKeys = currentRetainedCacheKeys().union(restored.keys)
+        iconCaptureService.clearCache()
+        let merged = iconCaptureService.mergeValidCapturedIcons(restored, retainingKeys: validKeys)
+        capturedIconsByKey = merged
+    }
+
+    private func reloadIconsForCurrentAppearance() {
+        guard !isTerminating, operationalMode == .full else { return }
+        preloadIconsFromDiskCache()
+        if isSecondaryBarOpen {
+            updateSecondaryBarLayoutAndView()
+        }
+    }
+
+    private func installSystemEnvironmentObservers() {
+        removeSystemEnvironmentObservers()
+
+        // 监听系统浅色/深色外观切换（200ms 防抖切槽重装缓存）
+        themeChangeObserver = DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("AppleInterfaceThemeChangedNotification"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.scheduleThemeCacheReload()
+            }
+        }
+
+        // 监听第三方应用启动/退出（1.0s 防抖触发轻量扫描刷新，避免撞车整理或抓图）
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        appLaunchObserver = wsCenter.addObserver(
+            forName: NSWorkspace.didLaunchApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.scheduleAppLifecycleScan()
+            }
+        }
+        appTerminateObserver = wsCenter.addObserver(
+            forName: NSWorkspace.didTerminateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.scheduleAppLifecycleScan()
+            }
+        }
+    }
+
+    private func removeSystemEnvironmentObservers() {
+        if let observer = themeChangeObserver {
+            DistributedNotificationCenter.default().removeObserver(observer)
+            themeChangeObserver = nil
+        }
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        if let observer = appLaunchObserver {
+            wsCenter.removeObserver(observer)
+            appLaunchObserver = nil
+        }
+        if let observer = appTerminateObserver {
+            wsCenter.removeObserver(observer)
+            appTerminateObserver = nil
+        }
+    }
+
+    private func scheduleThemeCacheReload() {
+        themeReloadDebounceTask?.cancel()
+        themeReloadDebounceTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: 200_000_000)
+            } catch {
+                return
+            }
+            guard let self, !Task.isCancelled else { return }
+            self.reloadIconsForCurrentAppearance()
+        }
+    }
+
+    private func scheduleAppLifecycleScan() {
+        appLifecycleDebounceTask?.cancel()
+        appLifecycleDebounceTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: 1_000_000_000)
+            } catch {
+                return
+            }
+            guard let self,
+                  !Task.isCancelled,
+                  !self.isTerminating,
+                  !self.isOrganizingTopBar,
+                  !self.isRefreshingSecondaryIcons,
+                  !self.isSyncingMenuBar,
+                  self.activeClickForwardTask == nil,
+                  self.operationalMode != .blockedOnboarding else {
+                return
+            }
+            self.refreshMenuBarScan(capturePreviewIcons: false)
         }
     }
 
@@ -728,12 +1074,31 @@ final class BarDeckController: ObservableObject {
         let validKeys = currentRetainedCacheKeys()
         let merged = iconCaptureService.mergeValidCapturedIcons(newResults, retainingKeys: validKeys)
         capturedIconsByKey = merged
+
+        // 将本次新抓到的有效图标同步落盘至当前外观分槽（0o700 / 0o600）
+        guard operationalMode == .full else { return }
+        var toPersist: [String: CachedIconPayload] = [:]
+        for (key, icon) in newResults where icon.state == .valid {
+            if let cgImage = icon.image, !SectionReconciler.isEphemeralUnattributedKey(key) {
+                toPersist[key] = CachedIconPayload(
+                    image: cgImage,
+                    logicalWidth: icon.logicalWidth,
+                    logicalHeight: icon.logicalHeight
+                )
+            }
+        }
+        if !toPersist.isEmpty {
+            iconDiskCache.saveBatch(toPersist, appearance: currentAppearanceVariant())
+        }
     }
 
-    private func pruneCapturedIconCache() {
+    private func pruneCapturedIconCache(alsoPruneDisk: Bool = false) {
         let validKeys = currentRetainedCacheKeys()
         let pruned = iconCaptureService.mergeValidCapturedIcons([:], retainingKeys: validKeys)
         capturedIconsByKey = pruned
+        if alsoPruneDisk {
+            iconDiskCache.prune(retainingKeys: validKeys)
+        }
     }
 
     private func currentRetainedCacheKeys() -> Set<String> {
@@ -928,7 +1293,7 @@ final class BarDeckController: ObservableObject {
     }
 
     func beginPromoteToVisible(item: ScannedMenuBarItem) {
-        guard !isTerminating, operationalMode != .blockedOnboarding, !item.isSystemLocked else {
+        guard !isTerminating, operationalMode != .blockedOnboarding, !isOrganizingTopBar, !item.isSystemLocked else {
             return
         }
         // 先设置 promoteToVisibleItem 再取消在途收起/刷新任务，确保被取消任务的 defer 不会误合幕布
@@ -1115,6 +1480,12 @@ final class BarDeckController: ObservableObject {
         if promoteToVisibleItem != nil {
             promoteToVisibleItem = nil
         }
+        organizeFinishTask?.cancel()
+        organizeFinishTask = nil
+        syncMenuBarTask?.cancel()
+        syncMenuBarTask = nil
+        isOrganizingTopBar = false
+        isSyncingMenuBar = false
         inPlaceCollapseCaptureTask?.cancel()
         inPlaceCollapseCaptureTask = nil
         manualRefreshTask?.cancel()
@@ -1127,6 +1498,7 @@ final class BarDeckController: ObservableObject {
         }
         iconCaptureService.clearCache()
         capturedIconsByKey.removeAll()
+        iconDiskCache.clearAll()
 
         var errors: [String] = []
         do {
@@ -1425,9 +1797,13 @@ final class BarDeckController: ObservableObject {
     }
 
     private func saveConfigSilently() {
+        // 绝不将临时 unattributed::wid::* 跨重启写入 config.json
+        let persistableItems = persistedConfigs.filter {
+            !SectionReconciler.isEphemeralUnattributedKey($0.itemKey)
+        }
         let document = BarDeckConfigDocument(
             preferences: preferences,
-            items: persistedConfigs
+            items: persistableItems
         )
         do {
             try configStore.save(document)

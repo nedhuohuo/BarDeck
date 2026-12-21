@@ -311,9 +311,19 @@ public enum SectionReconciler {
             )
         }
 
-        // 清洗历史脏配置（com.bardeck.*）并对旧版 `system.cc.<bundleID>` 做一次性迁移或去重
-        let withoutBarDeck = persisted.filter { !isDirtyBarDeckConfigKey($0.itemKey, ownBundleID: ownBundleID) }
-        let cleanedPersisted = migrateLegacyControlCenterBundleConfigs(withoutBarDeck, ownBundleID: ownBundleID)
+        let onlineKeySet = Set(filtered.map(\.itemKey))
+
+        // 清洗历史脏配置（com.bardeck.*）、清理未在线的历史临时 `unattributed::wid::*`，并对旧版 `system.cc.<bundleID>` 做一次性迁移或去重
+        let withoutDirtyAndStaleWid = persisted.filter { config in
+            if isDirtyBarDeckConfigKey(config.itemKey, ownBundleID: ownBundleID) {
+                return false
+            }
+            if isEphemeralUnattributedKey(config.itemKey) && !onlineKeySet.contains(config.itemKey) {
+                return false
+            }
+            return true
+        }
+        let cleanedPersisted = migrateLegacyControlCenterBundleConfigs(withoutDirtyAndStaleWid, ownBundleID: ownBundleID)
 
         var persistedByKey: [String: MenuBarItemConfig] = [:]
         for config in cleanedPersisted {
@@ -406,11 +416,15 @@ public enum SectionReconciler {
         )
         updatedConfigs.append(contentsOf: mergedHidden)
 
+        // 严守模块 4 契约：临时 `unattributed::wid::*` 仅作当次会话展示，绝不跨重启写入 config.json；
+        // 所有已归属第三方 App 的离线配置完整保留。
+        let persistedWithoutEphemeral = updatedConfigs.filter { !isEphemeralUnattributedKey($0.itemKey) }
+
         return ReconciledSections(
             visibleItems: sortedVisible,
             secondaryItems: sortedSecondary,
             hiddenItems: sortedHidden,
-            updatedPersistedConfigs: updatedConfigs
+            updatedPersistedConfigs: persistedWithoutEphemeral
         )
     }
 
@@ -579,6 +593,11 @@ public enum SectionReconciler {
             migrated.append(config)
         }
         return migrated
+    }
+
+    /// 判断是否为仅限当次会话有效的临时未归属窗口键（`unattributed::wid::*`，绝不跨重启持久化）
+    public static func isEphemeralUnattributedKey(_ key: String) -> Bool {
+        key.hasPrefix("unattributed::wid::")
     }
 
     /// 识别持久化历史配置中的 BarDeck 自身脏条目（用于升级自动清洗）

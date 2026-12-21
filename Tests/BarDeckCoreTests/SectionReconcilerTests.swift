@@ -768,4 +768,75 @@ final class SectionReconcilerTests: XCTestCase {
         XCTAssertFalse(savedKeys.contains("system.cc.com.tencent.xinWeChat"))
         XCTAssertEqual(savedKeys.filter { $0 == "com.tencent.xinWeChat::slot::0" }.count, 1)
     }
+
+    func testEphemeralUnattributedWidKeysNeverPersistAndStaleEntriesAreCleaned() {
+        let scanned = SectionReconciler.normalize(rawItems: [
+            // 在线的临时未归属后台项：当次会话展示，但绝不写入持久化配置
+            RawScannedMenuBarItem(
+                windowID: 910,
+                ownerPID: 100,
+                ownerName: "Control Center",
+                bundleIdentifier: nil,
+                cgWindowName: "Item-0",
+                axTitle: nil,
+                axIdentifier: nil,
+                appDisplayName: nil,
+                bounds: CGRect(x: 420, y: 0, width: 28, height: 24)
+            ),
+            // 在线的正常已归属第三方应用
+            RawScannedMenuBarItem(
+                windowID: 911,
+                ownerPID: 100,
+                ownerName: "Control Center",
+                bundleIdentifier: "com.tencent.xinWeChat",
+                cgWindowName: "Item-0",
+                axTitle: nil,
+                axIdentifier: nil,
+                appDisplayName: "微信",
+                bounds: CGRect(x: 470, y: 0, width: 42, height: 24)
+            )
+        ])
+
+        let persisted: [MenuBarItemConfig] = [
+            // 历史残留的离线 unattributed::wid::* 必须被清除
+            MenuBarItemConfig(
+                itemKey: "unattributed::wid::500",
+                appName: "后台菜单项 #1",
+                isNameFallback: true,
+                section: .secondary,
+                orderIndex: 0
+            ),
+            MenuBarItemConfig(
+                itemKey: "unattributed::wid::501",
+                appName: "后台菜单项 #2",
+                isNameFallback: true,
+                section: .hidden,
+                orderIndex: 0
+            ),
+            // 正常的离线第三方 App 记忆必须完整保留
+            MenuBarItemConfig(
+                itemKey: "com.offline.keepme::slot::0",
+                appName: "Offline KeepMe",
+                section: .hidden,
+                orderIndex: 0
+            )
+        ]
+
+        let reconciled = SectionReconciler.reconcile(
+            scanned: scanned,
+            persisted: persisted,
+            triggerMinX: 1100.0,
+            ownWindowIDs: []
+        )
+
+        // 当次会话内存结果仍正常包含在线的未归属项
+        XCTAssertTrue(reconciled.secondaryItems.contains { $0.itemKey == "unattributed::wid::910" })
+        XCTAssertTrue(reconciled.secondaryItems.contains { $0.itemKey == "com.tencent.xinWeChat::slot::0" })
+
+        // 持久化配置中绝不包含任何 unattributed::wid::*，同时完整保留正常第三方离线配置
+        let persistedKeys = reconciled.updatedPersistedConfigs.map(\.itemKey)
+        XCTAssertFalse(persistedKeys.contains { SectionReconciler.isEphemeralUnattributedKey($0) })
+        XCTAssertTrue(persistedKeys.contains("com.tencent.xinWeChat::slot::0"))
+        XCTAssertTrue(persistedKeys.contains("com.offline.keepme::slot::0"))
+    }
 }

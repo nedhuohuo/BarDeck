@@ -150,12 +150,31 @@ final class PermissionService {
         return nil
     }
 
-    /// 采样顶部 Layer 25 状态栏窗口的最小 Y 坐标，用于判断是否处于自动隐藏收回态（`y < -2`）
-    nonisolated func sampleTopMenuBarMinY() -> Double? {
+    /// 采样指定屏幕（或默认主屏）顶部 Layer 25 状态栏窗口的中位 Y 坐标，兼容全部上下/左右多显示器
+    func sampleTopMenuBarMinY(for geometry: ScreenMenuBarGeometry? = nil) -> Double? {
+        if let geometry {
+            let primaryMaxY = Double(NSScreen.screens.first?.frame.maxY ?? geometry.screenFrame.maxY)
+            let cgTopY = primaryMaxY - Double(geometry.screenFrame.maxY)
+            return Self.sampleTopMenuBarMinY(
+                cgTopY: cgTopY,
+                screenMinX: Double(geometry.screenFrame.minX),
+                screenMaxX: Double(geometry.screenFrame.maxX)
+            )
+        }
+        return Self.sampleTopMenuBarMinY(cgTopY: 0.0, screenMinX: nil, screenMaxX: nil)
+    }
+
+    private nonisolated static func sampleTopMenuBarMinY(
+        cgTopY: Double,
+        screenMinX: Double?,
+        screenMaxX: Double?
+    ) -> Double? {
         guard let infoList = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] else {
             return nil
         }
 
+        let minBandY = cgTopY - 60.0
+        let maxBandY = cgTopY + 10.0
         var candidateYs: [Double] = []
         for entry in infoList {
             guard let layer = entry[kCGWindowLayer as String] as? Int, layer == 25 else {
@@ -168,9 +187,16 @@ final class PermissionService {
             let h = Double(bounds.height)
             let w = Double(bounds.width)
             let y = Double(bounds.minY)
-            if h >= 18.0 && h <= 45.0 && w > 0.0 && y >= -60.0 && y <= 10.0 {
-                candidateYs.append(y)
+            guard h >= 18.0 && h <= 45.0 && w > 0.0 && y >= minBandY && y <= maxBandY else {
+                continue
             }
+            if let minX = screenMinX, let maxX = screenMaxX {
+                let midX = Double(bounds.midX)
+                guard midX >= minX - 2.0 && midX <= maxX + 2.0 else {
+                    continue
+                }
+            }
+            candidateYs.append(y)
         }
 
         guard !candidateYs.isEmpty else {
@@ -180,22 +206,23 @@ final class PermissionService {
         return candidateYs[candidateYs.count / 2]
     }
 
-    /// 自动隐藏菜单栏模式下，先将光标移至目标屏 Quartz 真实顶边右上安全角唤出菜单栏（支持取消立即退出）
+    /// 自动隐藏菜单栏模式下，先将光标移至目标屏 Quartz 真实顶边右上安全角唤出菜单栏（支持多屏与取消立即退出）
     func ensureMenuBarRevealedIfNeeded(geometry: ScreenMenuBarGeometry, timeoutMs: Int = 350) async -> MenuBarRevealToken {
         guard !Task.isCancelled else {
             return MenuBarRevealToken(didMoveCursor: false, savedCursorLocation: nil)
         }
 
-        let initialMinY = sampleTopMenuBarMinY()
-        let isCurrentlyHidden = initialMinY.map { $0 < -2.0 } ?? false
+        // 将目标屏顶边换算为 Quartz 全局坐标系顶边，兼容全部上下/左右多显示器
+        let primaryMaxY = Double(NSScreen.screens.first?.frame.maxY ?? geometry.screenFrame.maxY)
+        let cgTopY = primaryMaxY - Double(geometry.screenFrame.maxY)
+
+        let initialMinY = sampleTopMenuBarMinY(for: geometry)
+        let isCurrentlyHidden = initialMinY.map { $0 < cgTopY - 2.0 } ?? false
         guard isMenuBarAutoHidden() && isCurrentlyHidden else {
             return MenuBarRevealToken(didMoveCursor: false, savedCursorLocation: nil)
         }
 
-        // 将目标屏顶边换算为 Quartz 全局坐标系顶边，兼容非顶对齐多显示器
-        let primaryMaxY = NSScreen.screens.first?.frame.maxY ?? geometry.screenFrame.maxY
-        let cgTopY = primaryMaxY - geometry.screenFrame.maxY + 1.0
-        let revealPoint = CGPoint(x: Double(geometry.screenFrame.maxX) - 24.0, y: Double(cgTopY))
+        let revealPoint = CGPoint(x: Double(geometry.screenFrame.maxX) - 24.0, y: cgTopY + 1.0)
 
         let savedLocation = CGEvent(source: nil)?.location
         CGWarpMouseCursorPosition(revealPoint)
@@ -213,7 +240,7 @@ final class PermissionService {
             if Task.isCancelled {
                 break
             }
-            if let currentY = sampleTopMenuBarMinY(), currentY >= -2.0 {
+            if let currentY = sampleTopMenuBarMinY(for: geometry), currentY >= cgTopY - 2.0 {
                 break
             }
             do {

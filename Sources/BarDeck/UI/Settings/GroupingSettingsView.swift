@@ -140,13 +140,14 @@ struct GroupingSettingsView: View {
             Spacer()
 
             Button {
-                controller.refreshMenuBarScan(capturePreviewIcons: true)
+                controller.syncMenuBarNow()
             } label: {
-                Label("刷新图标列表", systemImage: "arrow.clockwise")
+                Label("立即同步", systemImage: "arrow.clockwise")
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            .accessibilityHint("重新扫描顶部菜单栏物理位置并同步三区")
+            .disabled(controller.isSyncingMenuBar)
+            .accessibilityHint("同步顶部菜单栏最新分区并刷新图标缓存")
 
             Button {
                 showUnmanagedHelpPopover.toggle()
@@ -263,6 +264,51 @@ struct GroupingSettingsView: View {
                     .foregroundStyle(ThemeTokens.textSecondary)
 
                 Spacer()
+
+                if controller.isOrganizingTopBar {
+                    Button("取消") {
+                        controller.cancelOrganizeTopBar()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Button("完成并锁定") {
+                        controller.finishOrganizeTopBar()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                } else {
+                    Button {
+                        controller.beginOrganizeTopBar()
+                    } label: {
+                        Label("整理顶部常驻", systemImage: "hand.draw")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(controller.operationalMode == .blockedOnboarding || controller.isSyncingMenuBar)
+                }
+            }
+
+            if controller.isOrganizingTopBar {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "hand.point.up.left.fill")
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.top, 1)
+                    Text("顶部菜单栏已全部展开：请按住 ⌘ 将要常驻的图标拖至 BarDeck 右侧，其余留左侧，完成后点击「完成并锁定」。")
+                        .font(.callout)
+                        .foregroundStyle(ThemeTokens.textPrimary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: ThemeTokens.chipCornerRadius)
+                        .fill(ThemeTokens.accentTint)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: ThemeTokens.chipCornerRadius)
+                        .strokeBorder(Color.accentColor.opacity(0.4), lineWidth: 1)
+                )
             }
 
             // 微缩物理菜单栏边界语义条：刘海分界 + BarDeck 锚点线 + 物理常驻芯片
@@ -291,7 +337,7 @@ struct GroupingSettingsView: View {
                 }
 
                 if controller.visibleItems.isEmpty {
-                    Text("暂未扫描到常驻图标，请点击右上角「刷新图标列表」。")
+                    Text("暂未扫描到常驻图标，请点击右上角「立即同步」。")
                         .font(.callout)
                         .foregroundStyle(ThemeTokens.textTertiary)
                         .padding(.vertical, 6)

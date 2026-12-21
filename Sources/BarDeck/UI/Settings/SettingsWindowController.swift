@@ -59,6 +59,9 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTo
     }
 
     func windowWillClose(_ notification: Notification) {
+        if controller.isOrganizingTopBar {
+            controller.finishOrganizeTopBar()
+        }
         controller.handleSettingsWindowClosed()
     }
 

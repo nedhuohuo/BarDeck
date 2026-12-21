@@ -16,6 +16,7 @@ let package = Package(
             path: "Sources/BarDeckCore",
             linkerSettings: [
                 .linkedFramework("CoreGraphics"),
+                .linkedFramework("ImageIO"),
                 .linkedFramework("ServiceManagement")
             ]
         ),
