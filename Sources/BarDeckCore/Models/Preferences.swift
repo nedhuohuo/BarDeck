@@ -1,15 +1,23 @@
 import Foundation
 
-/// 菜单栏图标间距三档预设（基于 M0 macOS 26.6.2 Liquid Glass 实机验证锁定参数）
+/// 菜单栏图标间距预设（基于 M0 macOS 26.6.2 Liquid Glass 实机验证锁定参数；额外区分系统已有的自定义非预设值）
 public enum SpacingPreset: String, Codable, CaseIterable, Sendable, Equatable {
     case systemDefault
     case compact
     case ultraCompact
+    case custom
+
+    /// 设置页供用户点选的 3 档标准预设
+    public static let selectablePresets: [SpacingPreset] = [
+        .systemDefault,
+        .compact,
+        .ultraCompact
+    ]
 
     /// `NSStatusItemSpacing` 写入值，`nil` 表示清除自定义键恢复系统默认（16pt）
     public var spacingValue: Int? {
         switch self {
-        case .systemDefault:
+        case .systemDefault, .custom:
             return nil
         case .compact:
             return 8
@@ -21,7 +29,7 @@ public enum SpacingPreset: String, Codable, CaseIterable, Sendable, Equatable {
     /// `NSStatusItemSelectionPadding` 写入值，`nil` 表示恢复系统默认
     public var selectionPaddingValue: Int? {
         switch self {
-        case .systemDefault:
+        case .systemDefault, .custom:
             return nil
         case .compact:
             return 6
@@ -38,6 +46,8 @@ public enum SpacingPreset: String, Codable, CaseIterable, Sendable, Equatable {
             return "紧凑"
         case .ultraCompact:
             return "极紧凑"
+        case .custom:
+            return "自定义"
         }
     }
 
@@ -49,6 +59,8 @@ public enum SpacingPreset: String, Codable, CaseIterable, Sendable, Equatable {
             return "间距 8 / 6pt（约节省 20.6% 宽度，胶囊无裁切）"
         case .ultraCompact:
             return "间距 6 / 4pt（约节省 25.8% 宽度，高密度收纳）"
+        case .custom:
+            return "当前系统存在非预设自定义间距，可切换档位或一键恢复系统默认"
         }
     }
 
@@ -64,6 +76,8 @@ public enum SpacingPreset: String, Codable, CaseIterable, Sendable, Equatable {
             return "8, 6"
         case .ultraCompact:
             return "6, 4"
+        case .custom:
+            return "自定义"
         }
     }
 }

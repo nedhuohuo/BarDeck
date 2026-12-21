@@ -130,12 +130,12 @@ final class StatusBarManager: NSObject {
         triggerItem?.button?.window?.frame
     }
 
-    /// 获取触发图标在 CG 顶部坐标系下的左边界 `minX`，作为物理常驻区与收纳池的唯一分界线
-    func triggerMinXInCG(fallbackScreenMaxX: Double) -> Double {
-        if let frame = triggerItem?.button?.window?.frame {
-            return Double(frame.minX)
+    /// 获取触发图标左边界 `minX`；窗口尚不可用时返回 `nil`（严逻辑 #6：绝不编造假坐标）
+    func triggerMinXInCG() -> Double? {
+        guard let frame = triggerItem?.button?.window?.frame else {
+            return nil
         }
-        return fallbackScreenMaxX - 180.0
+        return Double(frame.minX)
     }
 
     private func ensureTriggerItemExists() {
@@ -153,7 +153,7 @@ final class StatusBarManager: NSObject {
             button.setAccessibilityHelp("点击切换二级悬浮条，右键打开快捷菜单")
 
             // 5×5pt 琥珀状态圆点（仅缺屏录降级态显示，独立子视图以保持主图标 template 反色能力）
-            let dot = NSView(frame: NSRect(x: 18, y: 4, width: 5, height: 5))
+            let dot = NSView(frame: computeBottomRightDotFrame(in: button))
             dot.wantsLayer = true
             dot.layer?.cornerRadius = 2.5
             dot.layer?.backgroundColor = NSColor.systemOrange.cgColor
@@ -167,7 +167,6 @@ final class StatusBarManager: NSObject {
 
     private func ensureCurtainItemExists() {
         guard curtainItem == nil else { return }
-        // 后创建的 NSStatusItem 天然位于先创建 triggerItem 的紧邻左侧
         let item = NSStatusBar.system.statusItem(withLength: Self.collapsedCurtainLength)
         item.autosaveName = Self.curtainAutosaveName
         item.behavior = []
@@ -186,6 +185,16 @@ final class StatusBarManager: NSObject {
         curtainItem = nil
     }
 
+    /// 兼容 `NSStatusBarButton.isFlipped` 坐标系，将 5×5pt 琥珀圆点精确定位在图标右下角
+    private func computeBottomRightDotFrame(in button: NSStatusBarButton) -> NSRect {
+        let dotSize: CGFloat = 5.0
+        let width = button.bounds.width > 0 ? button.bounds.width : Self.triggerItemLength
+        let height = button.bounds.height > 0 ? button.bounds.height : 22.0
+        let x = max(2.0, width - dotSize - 3.0)
+        let y = button.isFlipped ? max(2.0, height - dotSize - 3.0) : 3.0
+        return NSRect(x: x, y: y, width: dotSize, height: dotSize)
+    }
+
     private func updateTriggerAppearance() {
         guard let button = triggerItem?.button else { return }
 
@@ -199,13 +208,15 @@ final class StatusBarManager: NSObject {
             button.image = baseImage
         }
 
-        let isDegraded = (currentMode == .degradedInPlace)
-        warningDotView?.isHidden = !isDegraded
+        if let dot = warningDotView {
+            dot.frame = computeBottomRightDotFrame(in: button)
+            dot.isHidden = (currentMode != .degradedInPlace)
+        }
 
         let isHighlighted = isSecondaryBarOpen || (curtainState == .expanded)
         button.highlight(isHighlighted)
 
-        if isDegraded {
+        if currentMode == .degradedInPlace {
             button.setAccessibilityValue("屏幕录制权限待恢复，当前为原位展开模式")
         } else if isSecondaryBarOpen || curtainState == .expanded {
             button.setAccessibilityValue("已展开")

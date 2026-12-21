@@ -107,4 +107,26 @@ final class BarLayoutCalculatorTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(layout.panelFrame.minX, externalDisplayFrame.minX + 12.0)
         XCTAssertLessThanOrEqual(layout.panelFrame.maxX, externalDisplayFrame.maxX - 12.0)
     }
+
+    func testNarrowScreenStrictlyEnforces12ptHorizontalMargins() {
+        let narrowScreen = CGRect(x: 0, y: 0, width: 200, height: 600)
+
+        let emptyLayout = BarLayoutCalculator.calculate(
+            screenFrame: narrowScreen,
+            menuBarHeight: 24.0,
+            triggerCenterX: 180.0,
+            capturedItemWidths: []
+        )
+        XCTAssertGreaterThanOrEqual(emptyLayout.panelFrame.minX, narrowScreen.minX + 12.0)
+        XCTAssertLessThanOrEqual(emptyLayout.panelFrame.maxX, narrowScreen.maxX - 12.0)
+
+        let populatedLayout = BarLayoutCalculator.calculate(
+            screenFrame: narrowScreen,
+            menuBarHeight: 24.0,
+            triggerCenterX: 180.0,
+            capturedItemWidths: [32.0, 32.0, 32.0]
+        )
+        XCTAssertGreaterThanOrEqual(populatedLayout.panelFrame.minX, narrowScreen.minX + 12.0)
+        XCTAssertLessThanOrEqual(populatedLayout.panelFrame.maxX, narrowScreen.maxX - 12.0)
+    }
 }

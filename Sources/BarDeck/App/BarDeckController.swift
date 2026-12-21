@@ -5,7 +5,7 @@ import Foundation
 import SwiftUI
 
 /// BarDeck `@MainActor` 唯一状态协调器：
-/// 统筹权限状态机、双 `NSStatusItem`、Layer 25 扫描对账、纯内存并发抓图、二级悬浮条、引导窗与 3 Tab 设置窗。
+/// 统筹权限状态机、双 `NSStatusItem`、异步 Layer 25 扫描对账、单飞纯内存抓图、二级悬浮条、引导窗与 3 Tab 设置窗。
 @MainActor
 final class BarDeckController: ObservableObject {
     @Published var permissionSnapshot: PermissionSnapshot
@@ -17,13 +17,17 @@ final class BarDeckController: ObservableObject {
     @Published var capturedIconsByKey: [String: CapturedMenuBarIcon] = [:]
     @Published var appIconsByKey: [String: NSImage] = [:]
     @Published var isSecondaryBarOpen: Bool = false
-    @Published var isInPlaceExpanded: Bool = false
+    /// 与 `statusBarManager.curtainState == .expanded` 保持单一真源同步
+    @Published private(set) var isInPlaceExpanded: Bool = false
     @Published var isSpacingSupported: Bool
+    @Published var customSpacingValuesSummary: String?
     @Published var showSpacingNoticeBanner: Bool = false
     @Published var spacingFeedbackError: String?
     @Published var logoutFallbackHint: String?
     @Published var promoteToVisibleItem: ScannedMenuBarItem?
     @Published var loginItemError: String?
+    @Published var hotkeyRegistrationError: String?
+    @Published var resetFeedbackError: String?
 
     let configStore: ConfigStore
     let spacingManager: SpacingManager
@@ -38,9 +42,16 @@ final class BarDeckController: ObservableObject {
 
     private var persistedConfigs: [MenuBarItemConfig] = []
     private var axElementsByKey: [String: AXUIElement] = [:]
+    private var isTerminating = false
+
+    private var scanTask: Task<Void, Never>?
+    private var previewCaptureTask: Task<Void, Never>?
     private var secondaryRefreshTask: Task<Void, Never>?
+    private var activeClickForwardTask: Task<Void, Never>?
+    private var logoutCheckTask: Task<Void, Never>?
+
     private var inPlaceCollapseMouseMonitor: Any?
-    private var inPlaceCollapseKeyMonitor: Any?
+    private var inPlaceCollapseLocalKeyMonitor: Any?
 
     private lazy var secondaryBarPanel: SecondaryBarPanel = {
         let panel = SecondaryBarPanel()
@@ -83,26 +94,29 @@ final class BarDeckController: ObservableObject {
         self.hotkeyService = resolvedHotkeyService
         self.hoverMonitor = resolvedHoverMonitor
 
-        let loadedDocument: BarDeckConfigDocument
-        do {
-            loadedDocument = try configStore.load()
-        } catch {
-            NSLog("BarDeck failed to load config.json, using default config: %@", "\(error)")
-            loadedDocument = .default
+        // 严逻辑 #7：配置文件损坏时自动改名备份为 config.corrupted.json 再回退默认，绝不静默覆盖
+        let loadOutcome = configStore.loadOrBackupCorrupted()
+        if let backupURL = loadOutcome.corruptedBackupURL {
+            NSLog("BarDeck backed up corrupted config.json to %@", backupURL.path)
         }
 
-        var prefs = loadedDocument.preferences
+        var prefs = loadOutcome.document.preferences
         prefs.launchAtLogin = loginItemManager.isEnabled
-        if spacingManager.isSupported {
+        let spacingSupported = spacingManager.isSupported
+        if spacingSupported {
             prefs.spacingPreset = spacingManager.detectCurrentPreset()
         }
 
         let snapshot = resolvedPermissionService.currentSnapshot()
         self.preferences = prefs
-        self.persistedConfigs = loadedDocument.items
+        self.persistedConfigs = loadOutcome.document.items
         self.permissionSnapshot = snapshot
         self.operationalMode = snapshot.operationalMode
-        self.isSpacingSupported = spacingManager.isSupported
+        self.isSpacingSupported = spacingSupported
+        self.customSpacingValuesSummary = Self.formatCustomSpacingSummary(
+            preset: prefs.spacingPreset,
+            manager: spacingManager
+        )
 
         bindServiceCallbacks()
     }
@@ -112,7 +126,12 @@ final class BarDeckController: ObservableObject {
     func start() {
         syncPermissionsAndRuntimeState()
 
-        hotkeyService.register(combo: preferences.toggleHotkey)
+        if let hotkey = preferences.toggleHotkey {
+            let registered = hotkeyService.register(combo: hotkey)
+            if !registered {
+                hotkeyRegistrationError = "全局快捷键 \(hotkey.displayString) 注册冲突，请重新录制。"
+            }
+        }
         hoverMonitor.setEnabled(preferences.hoverToExpand && operationalMode != .blockedOnboarding)
 
         if operationalMode == .blockedOnboarding || !preferences.hasCompletedOnboarding {
@@ -122,10 +141,21 @@ final class BarDeckController: ObservableObject {
         }
     }
 
-    /// 退出前强制同步释放全部分隔符与后台监听（AC-13 安全红线）
+    /// 退出前强制同步取消全部在途任务、释放全部分隔符与后台监听（AC-13 安全红线）
     func prepareForTermination() {
+        isTerminating = true
+
+        scanTask?.cancel()
+        scanTask = nil
+        previewCaptureTask?.cancel()
+        previewCaptureTask = nil
         secondaryRefreshTask?.cancel()
         secondaryRefreshTask = nil
+        activeClickForwardTask?.cancel()
+        activeClickForwardTask = nil
+        logoutCheckTask?.cancel()
+        logoutCheckTask = nil
+
         permissionService.stopOnboardingPolling()
         removeInPlaceAutoCollapseMonitors()
         hoverMonitor.stopMonitoring()
@@ -133,7 +163,9 @@ final class BarDeckController: ObservableObject {
         secondaryBarPanel.teardown()
         iconCaptureService.clearCache()
         capturedIconsByKey.removeAll()
+        promoteToVisibleItem = nil
         statusBarManager.teardownAllAndRestoreMenuBar()
+        syncInPlaceExpandedFlag()
     }
 
     func requestQuitApplication() {
@@ -144,10 +176,20 @@ final class BarDeckController: ObservableObject {
     // MARK: - 权限状态机与实时同步
 
     func syncPermissionsAndRuntimeState() {
+        guard !isTerminating else { return }
+
         let snapshot = permissionService.currentSnapshot()
         let previousMode = operationalMode
         permissionSnapshot = snapshot
         operationalMode = snapshot.operationalMode
+
+        // 撤销辅助功能时必须彻底移除原位展开监听、临时 Esc 热键与腾位引导状态
+        if operationalMode == .blockedOnboarding {
+            activeClickForwardTask?.cancel()
+            activeClickForwardTask = nil
+            promoteToVisibleItem = nil
+            removeInPlaceAutoCollapseMonitors()
+        }
 
         // 若屏幕录制权限在运行期被撤销（含月度复审拒绝），立即无崩溃关闭悬浮条并平滑降级
         if operationalMode != .full && isSecondaryBarOpen {
@@ -159,7 +201,7 @@ final class BarDeckController: ObservableObject {
             iconStyle: preferences.triggerIconStyle,
             isSecondaryBarOpen: isSecondaryBarOpen
         )
-        isInPlaceExpanded = (statusBarManager.curtainState == .expanded)
+        syncInPlaceExpandedFlag()
 
         hoverMonitor.setEnabled(preferences.hoverToExpand && operationalMode != .blockedOnboarding)
 
@@ -169,7 +211,7 @@ final class BarDeckController: ObservableObject {
     }
 
     func handleScreenParametersChanged() {
-        guard isSecondaryBarOpen else { return }
+        guard !isTerminating, isSecondaryBarOpen else { return }
         updateSecondaryBarLayoutAndView()
     }
 
@@ -180,7 +222,13 @@ final class BarDeckController: ObservableObject {
     // MARK: - 核心触发入口（左键 / 快捷键 / 悬停）
 
     func handlePrimaryToggle() {
+        guard !isTerminating else { return }
         syncPermissionsAndRuntimeState()
+
+        // 若「移到顶部常驻」引导浮层正处于打开态，先安全关闭并清理状态
+        if promoteToVisibleItem != nil {
+            cancelPromoteToVisible()
+        }
 
         switch operationalMode {
         case .blockedOnboarding:
@@ -198,10 +246,15 @@ final class BarDeckController: ObservableObject {
     }
 
     func toggleInPlaceExpand() {
+        guard !isTerminating else { return }
         syncPermissionsAndRuntimeState()
         guard operationalMode != .blockedOnboarding else {
             openOnboardingWindow()
             return
+        }
+
+        if promoteToVisibleItem != nil {
+            cancelPromoteToVisible()
         }
 
         if isSecondaryBarOpen {
@@ -216,8 +269,8 @@ final class BarDeckController: ObservableObject {
     }
 
     private func enterInPlaceExpand(installAutoCollapse: Bool) {
-        statusBarManager.setCurtainState(.expanded)
-        isInPlaceExpanded = true
+        guard !isTerminating else { return }
+        setCurtainStateAndSync(.expanded)
         if installAutoCollapse {
             installInPlaceAutoCollapseMonitors()
         }
@@ -225,24 +278,55 @@ final class BarDeckController: ObservableObject {
 
     private func collapseInPlaceExpand() {
         removeInPlaceAutoCollapseMonitors()
-        statusBarManager.setCurtainState(.collapsed)
-        isInPlaceExpanded = false
+        setCurtainStateAndSync(.collapsed)
     }
 
-    // MARK: - 状态栏扫描与 SSOT 对账
+    private func setCurtainStateAndSync(_ state: CurtainPhysicalState) {
+        guard !isTerminating else { return }
+        statusBarManager.setCurtainState(state)
+        syncInPlaceExpandedFlag()
+    }
+
+    private func syncInPlaceExpandedFlag() {
+        isInPlaceExpanded = (statusBarManager.curtainState == .expanded)
+    }
+
+    // MARK: - 状态栏异步扫描与 SSOT 对账
 
     func refreshMenuBarScan(capturePreviewIcons: Bool) {
+        guard !isTerminating else { return }
+        scanTask?.cancel()
+        previewCaptureTask?.cancel()
+        previewCaptureTask = nil
+        iconCaptureService.cancelInFlightCapture()
+
+        scanTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.performMenuBarScanAsync(capturePreviewIcons: capturePreviewIcons)
+        }
+    }
+
+    private func performMenuBarScanAsync(capturePreviewIcons: Bool) async {
+        guard !isTerminating, !Task.isCancelled else { return }
         syncPermissionsAndRuntimeState()
 
-        let geometry = currentActiveGeometry()
-        let scanOutput = scanner.scan(accessibilityTrusted: permissionSnapshot.accessibilityTrusted)
-        let triggerMinX = statusBarManager.triggerMinXInCG(fallbackScreenMaxX: Double(geometry.screenFrame.maxX))
-        let ownWindowIDs = statusBarManager.ownWindowIDs()
+        // 严逻辑 #6：取不到真实触发图标坐标或屏幕几何时 no-op 跳过对账与落盘，绝不编造假坐标
+        guard let geometry = currentActiveGeometry(),
+              statusBarManager.triggerMinXInCG() != nil else {
+            return
+        }
 
+        let scanOutput = await scanner.scanAsync(accessibilityTrusted: permissionSnapshot.accessibilityTrusted)
+        guard !isTerminating, !Task.isCancelled else { return }
+
+        guard let latestTriggerMinX = statusBarManager.triggerMinXInCG() else {
+            return
+        }
+        let ownWindowIDs = statusBarManager.ownWindowIDs()
         let reconciled = SectionReconciler.reconcile(
             scanned: scanOutput.items,
             persisted: persistedConfigs,
-            triggerMinX: triggerMinX,
+            triggerMinX: latestTriggerMinX,
             ownWindowIDs: ownWindowIDs
         )
 
@@ -254,19 +338,27 @@ final class BarDeckController: ObservableObject {
         persistedConfigs = reconciled.updatedPersistedConfigs
         saveConfigSilently()
 
-        if capturePreviewIcons && operationalMode == .full {
+        if capturePreviewIcons && operationalMode == .full && settingsWindowController?.window?.isVisible == true {
             let previewTargets = reconciled.secondaryItems + reconciled.hiddenItems
-            Task { @MainActor [weak self] in
+            previewCaptureTask?.cancel()
+            previewCaptureTask = Task { @MainActor [weak self] in
                 guard let self else { return }
                 let captured = await self.iconCaptureService.captureSecondaryItems(previewTargets, geometry: geometry)
+                guard !self.isTerminating,
+                      !Task.isCancelled,
+                      self.settingsWindowController?.window?.isVisible == true,
+                      let captured else {
+                    return
+                }
                 self.capturedIconsByKey = captured
             }
         }
     }
 
-    // MARK: - 二级悬浮条生命周期与并发抓图刷新
+    // MARK: - 二级悬浮条生命周期与单飞并发抓图刷新
 
     func openSecondaryBar() {
+        guard !isTerminating else { return }
         guard operationalMode == .full else {
             handlePrimaryToggle()
             return
@@ -276,32 +368,52 @@ final class BarDeckController: ObservableObject {
             collapseInPlaceExpand()
         }
 
-        let geometry = currentActiveGeometry()
-        refreshMenuBarScan(capturePreviewIcons: false)
-
-        isSecondaryBarOpen = true
-        statusBarManager.updateSecondaryBarOpenState(true)
-
-        // 先按当前扫描尺寸立即呈现框架，并随即并发抓图填充首帧（目标 <= 200ms）
-        let initialLayout = buildSecondaryBarLayout(geometry: geometry)
-        let initialView = makeSecondaryBarView(layout: initialLayout, backingScale: geometry.backingScaleFactor)
-        secondaryBarPanel.present(rootView: initialView, layout: initialLayout)
-
-        let itemsToCapture = secondaryItems
         secondaryRefreshTask?.cancel()
+        previewCaptureTask?.cancel()
+        previewCaptureTask = nil
+
         secondaryRefreshTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            if !itemsToCapture.isEmpty {
-                let captured = await self.iconCaptureService.captureSecondaryItems(itemsToCapture, geometry: geometry)
-                guard !Task.isCancelled, self.isSecondaryBarOpen else { return }
-                self.capturedIconsByKey = captured
-                self.updateSecondaryBarLayoutAndView()
+            await self.performMenuBarScanAsync(capturePreviewIcons: false)
+
+            // 阻塞 #11：扫描完成后必须复检 operationalMode == .full，若期间权限被撤绝不弹出悬浮条
+            guard !self.isTerminating, !Task.isCancelled else { return }
+            self.syncPermissionsAndRuntimeState()
+            guard self.operationalMode == .full else { return }
+            guard let geometry = self.currentActiveGeometry(),
+                  let layout = self.buildSecondaryBarLayout(geometry: geometry) else {
+                return
+            }
+
+            self.isSecondaryBarOpen = true
+            self.statusBarManager.updateSecondaryBarOpenState(true)
+            self.hotkeyService.registerTemporaryEscapeHotKey { [weak self] in
+                self?.closeSecondaryBar()
+            }
+
+            let initialView = self.makeSecondaryBarView(layout: layout, backingScale: geometry.backingScaleFactor)
+            self.secondaryBarPanel.present(rootView: initialView, layout: layout)
+
+            if !self.secondaryItems.isEmpty {
+                let captured = await self.iconCaptureService.captureSecondaryItems(
+                    self.secondaryItems,
+                    geometry: geometry
+                )
+                guard !self.isTerminating, !Task.isCancelled, self.isSecondaryBarOpen else { return }
+                if let captured {
+                    self.capturedIconsByKey = captured
+                    self.updateSecondaryBarLayoutAndView()
+                }
             }
 
             // 悬浮条保持打开期间每 1.5s 轻量刷新，收起时立即取消确保待机 CPU ≈ 0%
-            while !Task.isCancelled && self.isSecondaryBarOpen {
-                try? await Task.sleep(nanoseconds: 1_500_000_000)
-                guard !Task.isCancelled, self.isSecondaryBarOpen else { break }
+            while !Task.isCancelled && !self.isTerminating && self.isSecondaryBarOpen {
+                do {
+                    try await Task.sleep(nanoseconds: 1_500_000_000)
+                } catch {
+                    break
+                }
+                guard !Task.isCancelled, !self.isTerminating, self.isSecondaryBarOpen else { break }
 
                 let latestSnapshot = self.permissionService.currentSnapshot()
                 if latestSnapshot.operationalMode != .full {
@@ -309,15 +421,17 @@ final class BarDeckController: ObservableObject {
                     break
                 }
 
-                let activeGeo = self.currentActiveGeometry()
+                guard let activeGeo = self.currentActiveGeometry() else { continue }
                 if !self.secondaryItems.isEmpty {
                     let refreshed = await self.iconCaptureService.captureSecondaryItems(
                         self.secondaryItems,
                         geometry: activeGeo
                     )
-                    guard !Task.isCancelled, self.isSecondaryBarOpen else { break }
-                    self.capturedIconsByKey = refreshed
-                    self.updateSecondaryBarLayoutAndView()
+                    guard !Task.isCancelled, !self.isTerminating, self.isSecondaryBarOpen else { break }
+                    if let refreshed {
+                        self.capturedIconsByKey = refreshed
+                        self.updateSecondaryBarLayoutAndView()
+                    }
                 }
             }
         }
@@ -326,9 +440,17 @@ final class BarDeckController: ObservableObject {
     func closeSecondaryBar(animated: Bool = true) {
         secondaryRefreshTask?.cancel()
         secondaryRefreshTask = nil
-        isSecondaryBarOpen = false
-        secondaryBarPanel.dismiss(animated: animated)
-        statusBarManager.updateSecondaryBarOpenState(false)
+        iconCaptureService.cancelInFlightCapture()
+
+        if isSecondaryBarOpen {
+            isSecondaryBarOpen = false
+            secondaryBarPanel.dismiss(animated: animated)
+            statusBarManager.updateSecondaryBarOpenState(false)
+        }
+
+        if !isInPlaceExpanded {
+            hotkeyService.unregisterTemporaryEscapeHotKey()
+        }
 
         // 若设置窗也未打开，立即清空纯内存图标缓存
         if settingsWindowController?.window?.isVisible != true {
@@ -338,20 +460,25 @@ final class BarDeckController: ObservableObject {
     }
 
     private func updateSecondaryBarLayoutAndView() {
-        let geometry = currentActiveGeometry()
-        let layout = buildSecondaryBarLayout(geometry: geometry)
+        guard !isTerminating, isSecondaryBarOpen,
+              let geometry = currentActiveGeometry(),
+              let layout = buildSecondaryBarLayout(geometry: geometry) else {
+            return
+        }
         let view = makeSecondaryBarView(layout: layout, backingScale: geometry.backingScaleFactor)
         secondaryBarPanel.updateContent(rootView: view, layout: layout)
     }
 
-    private func buildSecondaryBarLayout(geometry: ScreenMenuBarGeometry) -> SecondaryBarLayoutResult {
-        let triggerFrame = statusBarManager.triggerWindowFrameInAppKit()
-        let triggerCenterX = triggerFrame.map { Double($0.midX) } ?? (Double(geometry.screenFrame.maxX) - 120.0)
+    private func buildSecondaryBarLayout(geometry: ScreenMenuBarGeometry) -> SecondaryBarLayoutResult? {
+        guard let triggerFrame = statusBarManager.triggerWindowFrameInAppKit() else {
+            return nil
+        }
+        let triggerCenterX = Double(triggerFrame.midX)
         let widths = secondaryItems.map { item -> Double in
             if let captured = capturedIconsByKey[item.itemKey] {
                 return captured.logicalWidth
             }
-            return max(18.0, Double(item.bounds.width))
+            return Double(item.bounds.width)
         }
         return BarLayoutCalculator.calculate(
             screenFrame: geometry.screenFrame,
@@ -364,7 +491,7 @@ final class BarDeckController: ObservableObject {
     private func makeSecondaryBarView(layout: SecondaryBarLayoutResult, backingScale: Double) -> SecondaryBarView {
         let displayItems: [SecondaryBarDisplayItem] = secondaryItems.map { item in
             let captured = capturedIconsByKey[item.itemKey]
-            let rawWidth = captured?.logicalWidth ?? max(18.0, Double(item.bounds.width))
+            let rawWidth = captured?.logicalWidth ?? Double(item.bounds.width)
             return SecondaryBarDisplayItem(
                 item: item,
                 capturedIcon: captured,
@@ -393,12 +520,22 @@ final class BarDeckController: ObservableObject {
         )
     }
 
+    /// 分层点击转发（带互斥防重入与退出取消守卫）
     private func handleSecondaryItemClick(item: ScannedMenuBarItem, kind: SecondaryClickKind) {
-        let geometry = currentActiveGeometry()
+        guard !isTerminating, activeClickForwardTask == nil else {
+            return
+        }
+        guard let geometry = currentActiveGeometry() else {
+            return
+        }
         let axElement = axElementsByKey[item.itemKey]
 
-        Task { @MainActor [weak self] in
+        activeClickForwardTask = Task { @MainActor [weak self] in
             guard let self else { return }
+            defer {
+                self.activeClickForwardTask = nil
+            }
+
             let outcome = await self.clickForwarder.forwardClick(
                 item: item,
                 axElement: axElement,
@@ -408,10 +545,12 @@ final class BarDeckController: ObservableObject {
                     self?.closeSecondaryBar(animated: false)
                 },
                 expandCurtain: { [weak self] in
-                    self?.statusBarManager.setCurtainState(.expanded)
-                    self?.isInPlaceExpanded = true
+                    guard let self, !self.isTerminating else { return }
+                    self.setCurtainStateAndSync(.expanded)
                 }
             )
+
+            guard !self.isTerminating, !Task.isCancelled else { return }
 
             switch outcome {
             case .axPressSucceeded:
@@ -419,6 +558,8 @@ final class BarDeckController: ObservableObject {
             case .forwardedInVisibleZone, .fellBackToInPlaceExpand:
                 // 保持分隔符短暂展开直至用户完成菜单操作点击外部或按 Esc 后自动归位
                 self.installInPlaceAutoCollapseMonitors()
+            case .cancelled:
+                break
             }
         }
     }
@@ -426,6 +567,7 @@ final class BarDeckController: ObservableObject {
     // MARK: - 设置页 0ms 逻辑分组、调序与「移到顶部常驻」引导
 
     func moveItem(itemKey: String, to targetSection: MenuBarSection, at targetIndex: Int? = nil) {
+        guard !isTerminating else { return }
         if targetSection == .visible {
             if let found = (secondaryItems + hiddenItems).first(where: { $0.itemKey == itemKey }) {
                 beginPromoteToVisible(item: found)
@@ -443,19 +585,21 @@ final class BarDeckController: ObservableObject {
     }
 
     func nudgeItem(itemKey: String, offset: Int) {
+        guard !isTerminating else { return }
         let result = SectionReconciler.nudgeItem(itemKey: itemKey, offset: offset, in: persistedConfigs)
         applyMutationResult(result)
     }
 
     func beginPromoteToVisible(item: ScannedMenuBarItem) {
-        guard !item.isSystemLocked else { return }
+        guard !isTerminating, operationalMode != .blockedOnboarding, !item.isSystemLocked else {
+            return
+        }
         if isSecondaryBarOpen {
             closeSecondaryBar(animated: false)
         }
         removeInPlaceAutoCollapseMonitors()
         promoteToVisibleItem = item
-        statusBarManager.setCurtainState(.expanded)
-        isInPlaceExpanded = true
+        setCurtainStateAndSync(.expanded)
     }
 
     func finishPromoteToVisible() {
@@ -466,7 +610,19 @@ final class BarDeckController: ObservableObject {
 
     func cancelPromoteToVisible() {
         promoteToVisibleItem = nil
-        collapseInPlaceExpand()
+        if statusBarManager.curtainState == .expanded {
+            collapseInPlaceExpand()
+        }
+    }
+
+    /// 供 `.sheet(item:onDismiss:)` 调用：即使用户按 `Esc` 关闭浮层，也可靠归位 `curtainItem`
+    func handlePromoteSheetDismissed() {
+        if promoteToVisibleItem != nil {
+            promoteToVisibleItem = nil
+        }
+        if statusBarManager.curtainState == .expanded && inPlaceCollapseMouseMonitor == nil {
+            collapseInPlaceExpand()
+        }
     }
 
     private func applyMutationResult(_ result: Result<[MenuBarItemConfig], SectionMutationError>) {
@@ -476,7 +632,6 @@ final class BarDeckController: ObservableObject {
         persistedConfigs = updatedConfigs
         saveConfigSilently()
 
-        // 按新逻辑顺序 0ms 即时重排内存视图数组，不重扫不闪烁
         let allOnlineByKey = Dictionary(
             uniqueKeysWithValues: (visibleItems + secondaryItems + hiddenItems).map { ($0.itemKey, $0) }
         )
@@ -515,8 +670,15 @@ final class BarDeckController: ObservableObject {
     }
 
     func setToggleHotkey(_ combo: HotkeyCombo?) {
+        hotkeyRegistrationError = nil
+        let didRegister = hotkeyService.register(combo: combo)
+        if !didRegister, let combo {
+            hotkeyRegistrationError = "快捷键 \(combo.displayString) 已被系统或其他应用占用，请更换组合键。"
+            // 恢复之前的有效热键，不静默丢失原有配置
+            _ = hotkeyService.register(combo: preferences.toggleHotkey)
+            return
+        }
         preferences.toggleHotkey = combo
-        hotkeyService.register(combo: combo)
         saveConfigSilently()
     }
 
@@ -533,6 +695,7 @@ final class BarDeckController: ObservableObject {
             iconStyle: style,
             isSecondaryBarOpen: isSecondaryBarOpen
         )
+        syncInPlaceExpandedFlag()
         saveConfigSilently()
     }
 
@@ -553,6 +716,7 @@ final class BarDeckController: ObservableObject {
         do {
             try spacingManager.apply(preset: preset)
             preferences.spacingPreset = preset
+            customSpacingValuesSummary = Self.formatCustomSpacingSummary(preset: preset, manager: spacingManager)
             showSpacingNoticeBanner = true
             saveConfigSilently()
         } catch SpacingManagerError.unsupportedOSVersion {
@@ -569,50 +733,111 @@ final class BarDeckController: ObservableObject {
     func dismissSpacingNoticeBanner() {
         showSpacingNoticeBanner = false
         logoutFallbackHint = nil
+        logoutCheckTask?.cancel()
+        logoutCheckTask = nil
     }
 
-    /// 注销二次确认后执行：先同步还原菜单栏，再经辅助功能发送系统原生 `⇧⌘Q`（零 AppleEvents 权限）
+    /// 注销二次确认后执行：
+    /// 绝不提前移除 `triggerItem`（防止用户在系统注销弹窗点取消后应用失联）；
+    /// 仅先将 `curtainItem` 临时展开还原图标，再经辅助功能发送 `⇧⌘Q`，真正清理交由系统注销触发的退出链路。
     func executeGracefulLogoutAfterConfirmation() {
         logoutFallbackHint = nil
-        statusBarManager.teardownAllAndRestoreMenuBar()
+        logoutCheckTask?.cancel()
+
+        if isSecondaryBarOpen {
+            closeSecondaryBar(animated: false)
+        }
+        if operationalMode != .blockedOnboarding {
+            setCurtainStateAndSync(.expanded)
+        }
+
         let posted = clickForwarder.triggerGracefulLogoutViaAccessibility()
         if !posted {
             logoutFallbackHint = "未能自动唤起系统注销确认窗口，请前往左上角  菜单点击“退出登录”。"
-            statusBarManager.configure(
-                mode: operationalMode,
-                iconStyle: preferences.triggerIconStyle,
-                isSecondaryBarOpen: isSecondaryBarOpen
-            )
+            return
+        }
+
+        // 若系统注销窗口被前台拦截未唤起，1.2s 后显式展示手动前往  菜单的降级提示
+        logoutCheckTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: 1_200_000_000)
+            } catch {
+                return
+            }
+            guard let self, !self.isTerminating else { return }
+            self.logoutFallbackHint = "若系统未弹出注销确认窗口，请前往左上角  菜单点击“退出登录”。"
         }
     }
 
-    /// 重置所有配置（清除 config.json、恢复系统默认间距、清空快捷键与内存记忆）
+    /// 重置所有配置：先收起悬浮条与原位展开，再清除 config.json 与恢复系统默认间距，并显式回报任何失败
     func resetAllConfiguration() {
+        resetFeedbackError = nil
+
+        if promoteToVisibleItem != nil {
+            promoteToVisibleItem = nil
+        }
+        if isSecondaryBarOpen {
+            closeSecondaryBar(animated: false)
+        }
+        if isInPlaceExpanded {
+            collapseInPlaceExpand()
+        }
+
+        var errors: [String] = []
         do {
             let defaultsDoc = try configStore.resetAll()
             persistedConfigs = defaultsDoc.items
             preferences = defaultsDoc.preferences
             preferences.hasCompletedOnboarding = (operationalMode != .blockedOnboarding)
-            hotkeyService.register(combo: nil)
-            hoverMonitor.setEnabled(false)
-            if loginItemManager.isEnabled {
-                try? loginItemManager.setEnabled(false)
-            }
-            if spacingManager.isSupported {
-                try? spacingManager.restoreSystemDefault()
-            }
-            showSpacingNoticeBanner = false
-            spacingFeedbackError = nil
-            logoutFallbackHint = nil
-            statusBarManager.configure(
-                mode: operationalMode,
-                iconStyle: preferences.triggerIconStyle,
-                isSecondaryBarOpen: false
-            )
-            refreshMenuBarScan(capturePreviewIcons: settingsWindowController?.window?.isVisible == true)
         } catch {
-            NSLog("BarDeck resetAllConfiguration error: %@", "\(error)")
+            NSLog("BarDeck resetAllConfiguration configStore error: %@", "\(error)")
+            errors.append("配置文件清理失败（\(error.localizedDescription)）")
         }
+
+        hotkeyService.register(combo: nil)
+        hotkeyRegistrationError = nil
+        hoverMonitor.setEnabled(false)
+
+        if loginItemManager.isEnabled {
+            do {
+                try loginItemManager.setEnabled(false)
+            } catch {
+                NSLog("BarDeck resetAllConfiguration loginItem error: %@", "\(error)")
+                errors.append("登录项关闭失败（\(error.localizedDescription)）")
+            }
+        }
+        preferences.launchAtLogin = loginItemManager.isEnabled
+
+        if spacingManager.isSupported {
+            do {
+                try spacingManager.restoreSystemDefault()
+                preferences.spacingPreset = .systemDefault
+                customSpacingValuesSummary = nil
+            } catch {
+                NSLog("BarDeck resetAllConfiguration spacing error: %@", "\(error)")
+                preferences.spacingPreset = spacingManager.detectCurrentPreset()
+                customSpacingValuesSummary = Self.formatCustomSpacingSummary(
+                    preset: preferences.spacingPreset,
+                    manager: spacingManager
+                )
+                errors.append("系统间距恢复默认失败")
+            }
+        }
+
+        showSpacingNoticeBanner = false
+        spacingFeedbackError = nil
+        logoutFallbackHint = nil
+        if !errors.isEmpty {
+            resetFeedbackError = errors.joined(separator: "；")
+        }
+
+        statusBarManager.configure(
+            mode: operationalMode,
+            iconStyle: preferences.triggerIconStyle,
+            isSecondaryBarOpen: false
+        )
+        syncInPlaceExpandedFlag()
+        refreshMenuBarScan(capturePreviewIcons: settingsWindowController?.window?.isVisible == true)
     }
 
     // MARK: - 引导窗与设置窗调度
@@ -664,6 +889,8 @@ final class BarDeckController: ObservableObject {
     }
 
     func handleSettingsWindowClosed() {
+        previewCaptureTask?.cancel()
+        previewCaptureTask = nil
         if promoteToVisibleItem != nil {
             cancelPromoteToVisible()
         }
@@ -696,8 +923,14 @@ final class BarDeckController: ObservableObject {
             self?.handlePrimaryToggle()
         }
 
+        iconCaptureService.onPermissionDenied = { [weak self] in
+            self?.syncPermissionsAndRuntimeState()
+        }
+
         hoverMonitor.onHoverExpand = { [weak self] in
-            guard let self, !self.isSecondaryBarOpen, !self.isInPlaceExpanded else { return }
+            guard let self, !self.isTerminating, !self.isSecondaryBarOpen, !self.isInPlaceExpanded else {
+                return
+            }
             self.handlePrimaryToggle()
         }
         hoverMonitor.evaluateBlankHoverEligibility = { [weak self] appKitPoint in
@@ -705,29 +938,39 @@ final class BarDeckController: ObservableObject {
         }
     }
 
+    /// 基于光标当前所在屏幕精确判定顶部菜单栏空白区：
+    /// - 闭区间兼容顶部边缘 `y == screen.frame.maxY`
+    /// - 读取前台应用 `AXMenuBar` 最大 `maxX` 作为左边界（读取失败跳过，无硬编码 340pt）
     private func isPointInTopMenuBarBlankZone(_ appKitPoint: CGPoint) -> Bool {
-        guard operationalMode != .blockedOnboarding else { return false }
+        guard !isTerminating, operationalMode != .blockedOnboarding else { return false }
         guard !isSecondaryBarOpen, !isInPlaceExpanded, promoteToVisibleItem == nil else { return false }
-        guard let screen = permissionService.screen(containingAppKitPoint: appKitPoint) else { return false }
+        guard let screen = permissionService.screen(containingAppKitPoint: appKitPoint),
+              let geometry = permissionService.readScreenGeometry(for: screen) else {
+            return false
+        }
 
-        let geometry = permissionService.readScreenGeometry(for: screen)
         let menuBarBottomY = Double(screen.frame.maxY) - geometry.menuBarHeight
-        guard Double(appKitPoint.y) >= menuBarBottomY && Double(appKitPoint.y) <= Double(screen.frame.maxY) else {
+        let y = Double(appKitPoint.y)
+        guard y >= menuBarBottomY && y <= Double(screen.frame.maxY) else {
+            return false
+        }
+
+        // 严逻辑 #8：动态读取前台应用左侧菜单栏右边界；无法读取时直接跳过本次悬停触发
+        guard let leftMenuMaxX = scanner.frontmostAppMenuBarMaxX(on: screen.frame) else {
             return false
         }
 
         let x = Double(appKitPoint.x)
-        // 避开左侧应用菜单区域与刘海区域
-        let leftReserveEnd = Double(screen.frame.minX) + 340.0
-        if x < leftReserveEnd {
+        if x <= leftMenuMaxX + 4.0 {
             return false
         }
         if let notchRange = geometry.notchRangeX, notchRange.contains(x) {
             return false
         }
 
-        // 避开已知物理可见状态栏图标与触发图标自身
+        // 若触发图标位于当前屏幕，避开其右侧区域
         if let triggerFrame = statusBarManager.triggerWindowFrameInAppKit(),
+           screen.frame.intersects(triggerFrame),
            x >= Double(triggerFrame.minX) - 4.0 {
             return false
         }
@@ -739,7 +982,7 @@ final class BarDeckController: ObservableObject {
         return true
     }
 
-    private func currentActiveGeometry() -> ScreenMenuBarGeometry {
+    private func currentActiveGeometry() -> ScreenMenuBarGeometry? {
         if let triggerFrame = statusBarManager.triggerWindowFrameInAppKit(),
            let screen = permissionService.screen(containingAppKitPoint: CGPoint(x: triggerFrame.midX, y: triggerFrame.midY)) {
             return permissionService.readScreenGeometry(for: screen)
@@ -747,32 +990,60 @@ final class BarDeckController: ObservableObject {
         return permissionService.readScreenGeometry()
     }
 
+    /// 原位展开 / Tier 2 自动收起监听：
+    /// - 鼠标使用 `.leftMouseUp` / `.rightMouseUp` 并排除点击所在屏菜单栏与第三方 Popover/菜单浮层，避免误杀第三方菜单
+    /// - 键盘严禁全局 `.keyDown`（零输入监控权限），改为临时 Carbon `Esc` 热键 + 本地 `.keyDown` 监听
     private func installInPlaceAutoCollapseMonitors() {
         removeInPlaceAutoCollapseMonitors()
 
         inPlaceCollapseMouseMonitor = NSEvent.addGlobalMonitorForEvents(
-            matching: [.leftMouseDown, .rightMouseDown]
+            matching: [.leftMouseUp, .rightMouseUp]
         ) { [weak self] _ in
             let point = NSEvent.mouseLocation
             Task { @MainActor [weak self] in
-                guard let self, self.isInPlaceExpanded, self.promoteToVisibleItem == nil else { return }
-                let geo = self.currentActiveGeometry()
-                let menuBarBottom = Double(geo.screenFrame.maxY) - geo.menuBarHeight
-                // 点击顶部菜单栏自身时允许用户点选已展开图标；点击菜单栏外部自动收起恢复
-                if Double(point.y) < menuBarBottom {
-                    self.collapseInPlaceExpand()
-                }
+                self?.handleGlobalMouseUpDuringInPlaceExpand(at: point)
             }
         }
 
-        inPlaceCollapseKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
+        inPlaceCollapseLocalKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, self.isInPlaceExpanded, self.promoteToVisibleItem == nil else {
+                return event
+            }
             if event.keyCode == 53 { // Escape
-                Task { @MainActor [weak self] in
-                    guard let self, self.isInPlaceExpanded, self.promoteToVisibleItem == nil else { return }
-                    self.collapseInPlaceExpand()
-                }
+                self.collapseInPlaceExpand()
+                return nil
+            }
+            return event
+        }
+
+        hotkeyService.registerTemporaryEscapeHotKey { [weak self] in
+            guard let self, self.isInPlaceExpanded, self.promoteToVisibleItem == nil else {
+                return
+            }
+            self.collapseInPlaceExpand()
+        }
+    }
+
+    private func handleGlobalMouseUpDuringInPlaceExpand(at appKitPoint: CGPoint) {
+        guard !isTerminating, isInPlaceExpanded, promoteToVisibleItem == nil else {
+            return
+        }
+
+        // 按点击坐标所在屏幕判断菜单栏区域（兼容纵向多屏）
+        if let clickedScreen = permissionService.screen(containingAppKitPoint: appKitPoint),
+           let clickedGeo = permissionService.readScreenGeometry(for: clickedScreen) {
+            let menuBarBottom = Double(clickedScreen.frame.maxY) - clickedGeo.menuBarHeight
+            if Double(appKitPoint.y) >= menuBarBottom && Double(appKitPoint.y) <= Double(clickedScreen.frame.maxY) {
+                return
             }
         }
+
+        // 命中第三方已弹出的菜单或 Popover 浮层时不提前推走宿主图标
+        if clickForwarder.isPointInsideThirdPartyPopupWindow(appKitPoint: appKitPoint) {
+            return
+        }
+
+        collapseInPlaceExpand()
     }
 
     private func removeInPlaceAutoCollapseMonitors() {
@@ -780,9 +1051,12 @@ final class BarDeckController: ObservableObject {
             NSEvent.removeMonitor(monitor)
             inPlaceCollapseMouseMonitor = nil
         }
-        if let monitor = inPlaceCollapseKeyMonitor {
+        if let monitor = inPlaceCollapseLocalKeyMonitor {
             NSEvent.removeMonitor(monitor)
-            inPlaceCollapseKeyMonitor = nil
+            inPlaceCollapseLocalKeyMonitor = nil
+        }
+        if !isSecondaryBarOpen {
+            hotkeyService.unregisterTemporaryEscapeHotKey()
         }
     }
 
@@ -796,5 +1070,16 @@ final class BarDeckController: ObservableObject {
         } catch {
             NSLog("BarDeck failed to save config.json: %@", "\(error)")
         }
+    }
+
+    private static func formatCustomSpacingSummary(
+        preset: SpacingPreset,
+        manager: SpacingManager
+    ) -> String? {
+        guard preset == .custom else { return nil }
+        let values = manager.readCurrentValues()
+        let spacingText = values.spacing.map(String.init) ?? "未设"
+        let paddingText = values.selectionPadding.map(String.init) ?? "未设"
+        return "当前系统自定义值：间距 \(spacingText) / 选中留白 \(paddingText)"
     }
 }

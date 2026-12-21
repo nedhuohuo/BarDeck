@@ -9,7 +9,7 @@ final class HoverMonitor {
     static let dwellDelaySeconds: TimeInterval = 0.25
 
     var onHoverExpand: (() -> Void)?
-    /// 提供当前是否允许悬停展开及左侧边界（避免落入左侧应用菜单或右侧已有图标区）
+    /// 提供当前光标是否落于所在屏幕顶部菜单栏空白区
     var evaluateBlankHoverEligibility: ((CGPoint) -> Bool)?
 
     private var globalMoveMonitor: Any?
@@ -18,16 +18,18 @@ final class HoverMonitor {
     private(set) var isEnabled = false
 
     func setEnabled(_ enabled: Bool) {
-        guard isEnabled != enabled else { return }
-        isEnabled = enabled
         if enabled {
+            guard !isEnabled || globalMoveMonitor == nil else { return }
+            isEnabled = true
             startMonitoring()
         } else {
             stopMonitoring()
         }
     }
 
+    /// 停止监听并同步将启用态归零，确保后续再次 `setEnabled(true)` 可正常重启
     func stopMonitoring() {
+        isEnabled = false
         if let monitor = globalMoveMonitor {
             NSEvent.removeMonitor(monitor)
             globalMoveMonitor = nil
@@ -37,7 +39,13 @@ final class HoverMonitor {
     }
 
     private func startMonitoring() {
-        stopMonitoring()
+        if let monitor = globalMoveMonitor {
+            NSEvent.removeMonitor(monitor)
+            globalMoveMonitor = nil
+        }
+        cancelDwellTimer()
+        hasTriggeredForCurrentEntry = false
+
         globalMoveMonitor = NSEvent.addGlobalMonitorForEvents(matching: .mouseMoved) { [weak self] _ in
             let location = NSEvent.mouseLocation
             Task { @MainActor [weak self] in
@@ -56,14 +64,13 @@ final class HoverMonitor {
             return
         }
 
-        // 同一次进入空白区只触发一次，避免反复抖动
         if hasTriggeredForCurrentEntry || dwellTimer != nil {
             return
         }
 
         dwellTimer = Timer.scheduledTimer(withTimeInterval: Self.dwellDelaySeconds, repeats: false) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.isEnabled else { return }
                 self.dwellTimer = nil
                 let stillEligible = self.evaluateBlankHoverEligibility?(NSEvent.mouseLocation) ?? false
                 guard stillEligible else { return }

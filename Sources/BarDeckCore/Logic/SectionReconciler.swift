@@ -60,6 +60,13 @@ public enum SectionReconciler {
         "com.apple.WindowServer"
     ]
 
+    private static let controlCenterOwnerNames: Set<String> = [
+        "Control Center",
+        "ControlCenter"
+    ]
+
+    private static let controlCenterBundleIdentifier = "com.apple.controlcenter"
+
     private static let controlCenterDisplayNames: [String: String] = [
         "Clock": "时钟",
         "BentoBox-0": "控制中心",
@@ -86,7 +93,9 @@ public enum SectionReconciler {
             return true
         }
         if let rawName = cgWindowName?.trimmingCharacters(in: .whitespacesAndNewlines), !rawName.isEmpty {
-            if lockedExactWindowNames.contains(rawName) || rawName.hasPrefix("BentoBox") {
+            let isHostedByControlCenter = controlCenterOwnerNames.contains(ownerName)
+                || bundleIdentifier == controlCenterBundleIdentifier
+            if isHostedByControlCenter && (lockedExactWindowNames.contains(rawName) || rawName.hasPrefix("BentoBox")) {
                 return true
             }
         }
@@ -114,7 +123,11 @@ public enum SectionReconciler {
 
         for raw in sortedRaw {
             let trimmedWindowName = raw.cgWindowName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let isControlCenterNative = !trimmedWindowName.isEmpty
+            let isHostedByControlCenter = controlCenterOwnerNames.contains(raw.ownerName)
+                || raw.bundleIdentifier == controlCenterBundleIdentifier
+            // 仅 Control Center 宿主窗口允许归入原生系统模块，防止第三方应用的非泛用窗口名被劫持为 system.cc.*
+            let isControlCenterNative = isHostedByControlCenter
+                && !trimmedWindowName.isEmpty
                 && !genericWindowNames.contains(trimmedWindowName.lowercased())
 
             let locked = isSystemLockedItem(
@@ -224,7 +237,8 @@ public enum SectionReconciler {
 
         for (index, item) in filtered.enumerated() {
             onlineKeys.insert(item.itemKey)
-            let isPhysicallyVisible = item.bounds.minX >= triggerMinX - boundaryTolerance
+            // 横跨分隔符项统一按中心点 `midX >= triggerMinX` 划归常驻区，否则归入收纳池
+            let isPhysicallyVisible = Double(item.bounds.midX) >= triggerMinX
             if item.isSystemLocked || isPhysicallyVisible {
                 visibleRaw.append(item)
                 continue
@@ -329,6 +343,11 @@ public enum SectionReconciler {
             return .failure(.systemLockedItemImmutable)
         }
 
+        // 物理常驻区只读，禁止通过逻辑层移动到二级悬浮栏或彻底隐藏
+        if existing.section == .visible {
+            return .failure(.visibleSectionIsPhysicallyManaged)
+        }
+
         var visibleList = configs
             .filter { $0.section == .visible && $0.itemKey != itemKey }
             .sorted { $0.orderIndex < $1.orderIndex }
@@ -395,7 +414,7 @@ public enum SectionReconciler {
         return cgWindowName
     }
 
-    /// 排除空串、纯数字与明显带计数波动的 AX Identifier，确保 `itemKey` 不随未读数抖动
+    /// 严格校验稳定 AX Identifier：凡含空白、数字、括号或加号计数后缀（如 "WeChat 99+"、"Messages (3)"）一律判不稳定，退回 slot 编号
     private static func isStableAXIdentifier(_ identifier: String) -> Bool {
         guard !identifier.isEmpty else {
             return false
@@ -404,9 +423,10 @@ public enum SectionReconciler {
         guard hasLetter else {
             return false
         }
-        // 包含空格后跟数字（如 "WeChat 40"）视为易变标题而非稳定标识符
-        let parts = identifier.split(separator: " ")
-        if parts.count > 1, let last = parts.last, last.allSatisfy({ $0.isNumber }) {
+        let volatileCharacters = CharacterSet.whitespacesAndNewlines
+            .union(.decimalDigits)
+            .union(CharacterSet(charactersIn: "()+"))
+        if identifier.unicodeScalars.contains(where: { volatileCharacters.contains($0) }) {
             return false
         }
         return true
@@ -422,7 +442,9 @@ public enum SectionReconciler {
         var seq = 0
 
         for item in online {
-            let rank = persistedByKey[item.itemKey]?.orderIndex ?? (Int.max - 10_000 + seq)
+            // 仅当持久化记录本就属于同一分区时沿用旧 orderIndex；跨区移入（如从 visible 拖入收纳池）一律追加至末尾
+            let existingSameSection = persistedByKey[item.itemKey].flatMap { $0.section == section ? $0 : nil }
+            let rank = existingSameSection?.orderIndex ?? (Int.max - 10_000 + seq)
             let config = MenuBarItemConfig(
                 itemKey: item.itemKey,
                 appName: item.appName,

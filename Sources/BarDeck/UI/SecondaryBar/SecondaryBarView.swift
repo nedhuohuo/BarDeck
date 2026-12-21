@@ -43,6 +43,11 @@ private final class SlotMouseCatcherView: NSView {
 
     private var trackingAreaRef: NSTrackingArea?
 
+    /// 确保非激活态悬浮面板首次左键点击即可立即命中，无需点两次
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
+    }
+
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let existing = trackingAreaRef {
@@ -108,6 +113,8 @@ struct SecondaryBarView: View {
     let onDismiss: () -> Void
 
     @State private var focusedIndex: Int = 0
+    /// 仅在键盘方向键/焦点导航激活后显示 2px 焦点环，避免鼠标呼出时首项常驻蓝框
+    @State private var isKeyboardFocusVisible: Bool = false
 
     var body: some View {
         Group {
@@ -218,8 +225,9 @@ struct SecondaryBarView: View {
                                 slotWidth: CGFloat(slot.width),
                                 slotHeight: CGFloat(slot.height),
                                 backingScaleFactor: backingScaleFactor,
-                                isKeyboardFocused: focusedIndex == slot.itemIndex,
+                                isKeyboardFocused: isKeyboardFocusVisible && focusedIndex == slot.itemIndex,
                                 onTrigger: { kind in
+                                    isKeyboardFocusVisible = false
                                     focusedIndex = slot.itemIndex
                                     onItemClick(entry.item, kind)
                                 }
@@ -276,12 +284,22 @@ struct SecondaryBarView: View {
 
     private func moveFocus(delta: Int) {
         guard !items.isEmpty else { return }
+        if !isKeyboardFocusVisible {
+            isKeyboardFocusVisible = true
+            focusedIndex = 0
+            return
+        }
         let next = min(max(0, focusedIndex + delta), items.count - 1)
         focusedIndex = next
     }
 
     private func moveFocusVertically(rowDelta: Int) {
         guard !layout.rows.isEmpty else { return }
+        if !isKeyboardFocusVisible {
+            isKeyboardFocusVisible = true
+            focusedIndex = 0
+            return
+        }
         for (rowIdx, row) in layout.rows.enumerated() {
             if let colIdx = row.firstIndex(where: { $0.itemIndex == focusedIndex }) {
                 let targetRow = min(max(0, rowIdx + rowDelta), layout.rows.count - 1)

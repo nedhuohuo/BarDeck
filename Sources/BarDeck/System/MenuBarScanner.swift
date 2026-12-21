@@ -5,6 +5,13 @@ import CoreGraphics
 import Darwin
 import Foundation
 
+/// 运行中应用的可跨线程只读快照（主线程采集，后台线程用于 AX 归属补全）
+private struct WorkspaceAppSnapshot: Sendable {
+    let pid: pid_t
+    let bundleIdentifier: String?
+    let localizedName: String?
+}
+
 /// 单个 `AXExtrasMenuBar` 项的几何与元信息
 private struct AXExtraItemRecord {
     let pid: pid_t
@@ -16,6 +23,12 @@ private struct AXExtraItemRecord {
     let element: AXUIElement
 }
 
+/// 后台扫描阶段产物（携带原始 AX 元素映射，回主线程补全 `NSImage` 图标）
+private struct DetachedScanPayload: @unchecked Sendable {
+    let items: [ScannedMenuBarItem]
+    let axElementsByKey: [String: AXUIElement]
+}
+
 /// 单次 Layer 25 状态栏扫描产物（含用于 Tier 1 无闪屏点击的 AXUIElement 映射）
 struct MenuBarScanOutput {
     let items: [ScannedMenuBarItem]
@@ -23,102 +36,43 @@ struct MenuBarScanOutput {
     let appIconsByKey: [String: NSImage]
 }
 
-/// Layer 25 状态栏扫描器（合并 NSWorkspace 与 proc_listpids 后台进程 AX 归属，遵守 macOS 26.6.2 避坑规则 #1/#2）
+/// Layer 25 状态栏扫描器：
+/// - 耗时的 `proc_listpids` 与全进程 `AXExtrasMenuBar` 遍历完全脱离 `@MainActor` 执行，保障悬浮条首帧响应
+/// - 为 `appElement`、`extrasBar` 与每个 `child` 统一设置 0.15s AX 短超时
+/// - 严守严逻辑 #4：仅凭 `AXExtrasMenuBar` 唯一几何匹配或 Control Center 原生名归属，不按 `ownerPID` 猜归属
 @MainActor
 final class MenuBarScanner {
-    private static let axMatchTolerance: Double = 3.0
+    private nonisolated static let axMatchTolerance: Double = 3.0
+    nonisolated static let axMessagingTimeoutSeconds: Float = 0.15
 
-    /// 执行全量状态栏扫描，返回已生成稳定 `itemKey` 的在线项及对应的 `AXUIElement` 映射
-    func scan(accessibilityTrusted: Bool) -> MenuBarScanOutput {
-        guard let infoList = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] else {
-            return MenuBarScanOutput(items: [], axElementsByKey: [:], appIconsByKey: [:])
-        }
-
-        let axRecords = accessibilityTrusted ? collectAXExtraMenuBarItems() : []
-        var rawItems: [RawScannedMenuBarItem] = []
-        var axElementByWindowID: [UInt32: AXUIElement] = [:]
-        var pidByWindowID: [UInt32: pid_t] = [:]
-
-        for entry in infoList {
-            guard let layer = entry[kCGWindowLayer as String] as? Int, layer == 25 else {
-                continue
-            }
-            guard let windowNumber = entry[kCGWindowNumber as String] as? Int,
-                  let wid = UInt32(exactly: windowNumber) else {
-                continue
-            }
-            guard let boundsDict = entry[kCGWindowBounds as String] as? NSDictionary,
-                  let bounds = CGRect(dictionaryRepresentation: boundsDict) else {
-                continue
-            }
-
-            // M0 避坑 #2：minY 放宽至 [-60, 10] 以兼容 _HIHideMenuBar=1 隐藏态（y = -33）
-            let height = Double(bounds.height)
-            let width = Double(bounds.width)
-            let minY = Double(bounds.minY)
-            guard height >= 18.0 && height <= 45.0 && width > 0.0 && minY >= -60.0 && minY <= 10.0 else {
-                continue
-            }
-
-            let ownerPID = Int32((entry[kCGWindowOwnerPID as String] as? Int) ?? 0)
-            let ownerName = (entry[kCGWindowOwnerName as String] as? String) ?? ""
-            let cgWindowName = entry[kCGWindowName as String] as? String
-
-            let matchedAX = findUniqueAXMatch(for: bounds, in: axRecords)
-
-            var resolvedBundleID = matchedAX?.bundleIdentifier
-            var resolvedDisplayName = matchedAX?.appDisplayName
-            var resolvedPID: pid_t = matchedAX?.pid ?? ownerPID
-
-            if resolvedBundleID == nil,
-               ownerName != "ControlCenter",
-               ownerName != "WindowServer",
-               let runningApp = NSRunningApplication(processIdentifier: ownerPID) {
-                resolvedBundleID = runningApp.bundleIdentifier
-                resolvedDisplayName = runningApp.localizedName
-                resolvedPID = ownerPID
-            }
-
-            if let axElement = matchedAX?.element {
-                axElementByWindowID[wid] = axElement
-            }
-            pidByWindowID[wid] = resolvedPID
-
-            rawItems.append(
-                RawScannedMenuBarItem(
-                    windowID: wid,
-                    ownerPID: resolvedPID,
-                    ownerName: ownerName,
-                    bundleIdentifier: resolvedBundleID,
-                    cgWindowName: cgWindowName,
-                    axTitle: matchedAX?.axTitle,
-                    axIdentifier: matchedAX?.axIdentifier,
-                    appDisplayName: resolvedDisplayName,
-                    bounds: bounds
-                )
+    /// 异步执行全量状态栏扫描（后台线程枚举 Layer 25 + AX，主线程装配已知 `bundleID` 的应用图标）
+    func scanAsync(accessibilityTrusted: Bool) async -> MenuBarScanOutput {
+        let workspaceApps = NSWorkspace.shared.runningApplications.map { app in
+            WorkspaceAppSnapshot(
+                pid: app.processIdentifier,
+                bundleIdentifier: app.bundleIdentifier,
+                localizedName: app.localizedName
             )
         }
 
-        let normalized = SectionReconciler.normalize(rawItems: rawItems)
+        let payload = await Task.detached(priority: .userInitiated) {
+            Self.performDetachedScan(
+                accessibilityTrusted: accessibilityTrusted,
+                workspaceApps: workspaceApps
+            )
+        }.value
 
-        var axByKey: [String: AXUIElement] = [:]
         var iconsByKey: [String: NSImage] = [:]
-        for item in normalized {
-            if let axElement = axElementByWindowID[item.windowID] {
-                axByKey[item.itemKey] = axElement
-            }
-            let pid = pidByWindowID[item.windowID] ?? item.ownerPID
-            if let app = NSRunningApplication(processIdentifier: pid), let icon = app.icon {
-                iconsByKey[item.itemKey] = icon
-            } else if let bundleID = item.bundleIdentifier,
-                      let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+        for item in payload.items {
+            if let bundleID = item.bundleIdentifier,
+               let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
                 iconsByKey[item.itemKey] = NSWorkspace.shared.icon(forFile: url.path)
             }
         }
 
         return MenuBarScanOutput(
-            items: normalized,
-            axElementsByKey: axByKey,
+            items: payload.items,
+            axElementsByKey: payload.axElementsByKey,
             appIconsByKey: iconsByKey
         )
     }
@@ -146,20 +100,138 @@ final class MenuBarScanner {
         return nil
     }
 
-    /// 合并 `NSWorkspace.shared.runningApplications` 与 `proc_listpids` 当前用户后台代理进程，收集全部 `AXExtrasMenuBar` 项
-    private func collectAXExtraMenuBarItems() -> [AXExtraItemRecord] {
-        var workspaceByPID: [pid_t: NSRunningApplication] = [:]
+    /// 读取当前前台应用 `AXMenuBar` 全部左侧菜单项的最大 `maxX`（替代硬编码 340pt 魔法数）；读取失败返回 `nil`
+    func frontmostAppMenuBarMaxX(on screenFrame: CGRect) -> Double? {
+        guard AXIsProcessTrusted(),
+              let frontApp = NSWorkspace.shared.frontmostApplication else {
+            return nil
+        }
+
+        let appElement = AXUIElementCreateApplication(frontApp.processIdentifier)
+        AXUIElementSetMessagingTimeout(appElement, Self.axMessagingTimeoutSeconds)
+
+        var menuBarRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appElement, kAXMenuBarAttribute as CFString, &menuBarRef) == .success,
+              let menuBarRef,
+              CFGetTypeID(menuBarRef) == AXUIElementGetTypeID() else {
+            return nil
+        }
+        let menuBar = unsafeBitCast(menuBarRef, to: AXUIElement.self)
+        AXUIElementSetMessagingTimeout(menuBar, Self.axMessagingTimeoutSeconds)
+
+        var childrenRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(menuBar, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+              let children = childrenRef as? [AXUIElement],
+              !children.isEmpty else {
+            return nil
+        }
+
+        var maxMenuX: Double?
+        for child in children {
+            AXUIElementSetMessagingTimeout(child, Self.axMessagingTimeoutSeconds)
+            guard let frame = Self.readAXFrame(of: child), frame.width > 0 else {
+                continue
+            }
+            let minX = Double(frame.minX)
+            let maxX = Double(frame.maxX)
+            // 仅统计落于目标屏幕内的左侧应用菜单项
+            if minX >= Double(screenFrame.minX) - 2.0 && maxX <= Double(screenFrame.maxX) + 2.0 {
+                maxMenuX = max(maxMenuX ?? maxX, maxX)
+            }
+        }
+        return maxMenuX
+    }
+
+    // MARK: - 后台线程核心扫描逻辑
+
+    private nonisolated static func performDetachedScan(
+        accessibilityTrusted: Bool,
+        workspaceApps: [WorkspaceAppSnapshot]
+    ) -> DetachedScanPayload {
+        guard let infoList = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] else {
+            return DetachedScanPayload(items: [], axElementsByKey: [:])
+        }
+
+        let axRecords = accessibilityTrusted
+            ? collectAXExtraMenuBarItems(workspaceApps: workspaceApps)
+            : []
+
+        var rawItems: [RawScannedMenuBarItem] = []
+        var axElementByWindowID: [UInt32: AXUIElement] = [:]
+
+        for entry in infoList {
+            guard let layer = entry[kCGWindowLayer as String] as? Int, layer == 25 else {
+                continue
+            }
+            guard let windowNumber = entry[kCGWindowNumber as String] as? Int,
+                  let wid = UInt32(exactly: windowNumber) else {
+                continue
+            }
+            guard let boundsDict = entry[kCGWindowBounds as String] as? NSDictionary,
+                  let bounds = CGRect(dictionaryRepresentation: boundsDict) else {
+                continue
+            }
+
+            // M0 避坑 #2：minY 放宽至 [-60, 10] 以兼容 _HIHideMenuBar=1 隐藏态（y = -33）
+            let height = Double(bounds.height)
+            let width = Double(bounds.width)
+            let minY = Double(bounds.minY)
+            guard height >= 18.0 && height <= 45.0 && width > 0.0 && minY >= -60.0 && minY <= 10.0 else {
+                continue
+            }
+
+            let ownerPID = Int32((entry[kCGWindowOwnerPID as String] as? Int) ?? 0)
+            let ownerName = (entry[kCGWindowOwnerName as String] as? String) ?? ""
+            let cgWindowName = entry[kCGWindowName as String] as? String
+
+            // 严逻辑 #4：仅通过 AXExtrasMenuBar 唯一几何匹配归属，不做 AX 未命中按 ownerPID 猜归属
+            let matchedAX = findUniqueAXMatch(for: bounds, in: axRecords)
+
+            if let axElement = matchedAX?.element {
+                axElementByWindowID[wid] = axElement
+            }
+
+            rawItems.append(
+                RawScannedMenuBarItem(
+                    windowID: wid,
+                    ownerPID: matchedAX?.pid ?? ownerPID,
+                    ownerName: ownerName,
+                    bundleIdentifier: matchedAX?.bundleIdentifier,
+                    cgWindowName: cgWindowName,
+                    axTitle: matchedAX?.axTitle,
+                    axIdentifier: matchedAX?.axIdentifier,
+                    appDisplayName: matchedAX?.appDisplayName,
+                    bounds: bounds
+                )
+            )
+        }
+
+        let normalized = SectionReconciler.normalize(rawItems: rawItems)
+        var axByKey: [String: AXUIElement] = [:]
+        for item in normalized {
+            if let axElement = axElementByWindowID[item.windowID] {
+                axByKey[item.itemKey] = axElement
+            }
+        }
+
+        return DetachedScanPayload(items: normalized, axElementsByKey: axByKey)
+    }
+
+    /// 合并主线程传入的运行中应用与 `proc_listpids` 当前用户后台代理进程，收集全部 `AXExtrasMenuBar` 项
+    private nonisolated static func collectAXExtraMenuBarItems(
+        workspaceApps: [WorkspaceAppSnapshot]
+    ) -> [AXExtraItemRecord] {
+        var workspaceByPID: [pid_t: WorkspaceAppSnapshot] = [:]
         var candidatePIDs: [pid_t] = []
         var seenPIDs: Set<pid_t> = []
         let currentPID = getpid()
         let currentUID = getuid()
 
-        for app in NSWorkspace.shared.runningApplications {
-            let pid = app.processIdentifier
-            guard pid > 1 && pid != currentPID else { continue }
-            workspaceByPID[pid] = app
-            if seenPIDs.insert(pid).inserted {
-                candidatePIDs.append(pid)
+        for app in workspaceApps {
+            guard app.pid > 1 && app.pid != currentPID else { continue }
+            workspaceByPID[app.pid] = app
+            if seenPIDs.insert(app.pid).inserted {
+                candidatePIDs.append(app.pid)
             }
         }
 
@@ -171,9 +243,12 @@ final class MenuBarScanner {
 
         var records: [AXExtraItemRecord] = []
         for pid in candidatePIDs {
+            if Task.isCancelled {
+                break
+            }
+
             let appElement = AXUIElementCreateApplication(pid)
-            // 短超时保护，防止个别卡死后台进程阻塞整个状态栏扫描
-            AXUIElementSetMessagingTimeout(appElement, 0.05)
+            AXUIElementSetMessagingTimeout(appElement, Self.axMessagingTimeoutSeconds)
 
             var extrasRef: CFTypeRef?
             let err = AXUIElementCopyAttributeValue(appElement, "AXExtrasMenuBar" as CFString, &extrasRef)
@@ -184,6 +259,7 @@ final class MenuBarScanner {
                 continue
             }
             let extrasBar = unsafeBitCast(extrasRef, to: AXUIElement.self)
+            AXUIElementSetMessagingTimeout(extrasBar, Self.axMessagingTimeoutSeconds)
 
             var childrenRef: CFTypeRef?
             let childrenErr = AXUIElementCopyAttributeValue(extrasBar, kAXChildrenAttribute as CFString, &childrenRef)
@@ -191,11 +267,13 @@ final class MenuBarScanner {
                 continue
             }
 
-            let runningApp = workspaceByPID[pid] ?? NSRunningApplication(processIdentifier: pid)
-            let bundleID = runningApp?.bundleIdentifier ?? resolveBundleIdentifier(forPID: pid)
-            let displayName = runningApp?.localizedName ?? resolveProcessName(forPID: pid)
+            let snapshot = workspaceByPID[pid]
+            let bundleID = snapshot?.bundleIdentifier ?? resolveBundleIdentifier(forPID: pid)
+            let displayName = snapshot?.localizedName ?? resolveProcessName(forPID: pid)
 
             for child in children {
+                // 对每个子元素同样设置短超时，避免个别无响应子控件拖挂整个扫描
+                AXUIElementSetMessagingTimeout(child, Self.axMessagingTimeoutSeconds)
                 guard let frame = readAXFrame(of: child), frame.width > 0 else {
                     continue
                 }
@@ -219,7 +297,7 @@ final class MenuBarScanner {
     }
 
     /// 枚举当前用户的全部存活进程 PID（仅筛当前 UID 且排除系统内核/自身进程）
-    private func enumerateCurrentUserPIDs(currentUID: uid_t, excluding selfPID: pid_t) -> [pid_t] {
+    private nonisolated static func enumerateCurrentUserPIDs(currentUID: uid_t, excluding selfPID: pid_t) -> [pid_t] {
         let initialBytes = proc_listpids(UInt32(PROC_ALL_PIDS), 0, nil, 0)
         guard initialBytes > 0 else {
             return []
@@ -253,14 +331,13 @@ final class MenuBarScanner {
         return result
     }
 
-    private func resolveBundleIdentifier(forPID pid: pid_t) -> String? {
+    private nonisolated static func resolveBundleIdentifier(forPID pid: pid_t) -> String? {
         var pathBuffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
         let length = proc_pidpath(pid, &pathBuffer, UInt32(pathBuffer.count))
         guard length > 0 else { return nil }
         let execPath = String(cString: pathBuffer)
         let execURL = URL(fileURLWithPath: execPath)
 
-        // 向上查找最近的 `.app` Bundle 目录
         var current = execURL.deletingLastPathComponent()
         while current.path != "/" {
             if current.pathExtension == "app" {
@@ -271,7 +348,7 @@ final class MenuBarScanner {
         return nil
     }
 
-    private func resolveProcessName(forPID pid: pid_t) -> String? {
+    private nonisolated static func resolveProcessName(forPID pid: pid_t) -> String? {
         var pathBuffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
         let length = proc_pidpath(pid, &pathBuffer, UInt32(pathBuffer.count))
         guard length > 0 else { return nil }
@@ -280,7 +357,10 @@ final class MenuBarScanner {
         return name.isEmpty ? nil : name
     }
 
-    private func findUniqueAXMatch(for bounds: CGRect, in records: [AXExtraItemRecord]) -> AXExtraItemRecord? {
+    private nonisolated static func findUniqueAXMatch(
+        for bounds: CGRect,
+        in records: [AXExtraItemRecord]
+    ) -> AXExtraItemRecord? {
         let candidates = records.filter { record in
             abs(Double(record.frame.minX - bounds.minX)) <= Self.axMatchTolerance
                 && abs(Double(record.frame.width - bounds.width)) <= Self.axMatchTolerance
@@ -288,7 +368,7 @@ final class MenuBarScanner {
         return candidates.count == 1 ? candidates[0] : nil
     }
 
-    private func readAXFrame(of element: AXUIElement) -> CGRect? {
+    private nonisolated static func readAXFrame(of element: AXUIElement) -> CGRect? {
         var posRef: CFTypeRef?
         var sizeRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &posRef) == .success,
@@ -310,7 +390,7 @@ final class MenuBarScanner {
         return CGRect(origin: point, size: size)
     }
 
-    private func readAXString(_ element: AXUIElement, attribute: String) -> String? {
+    private nonisolated static func readAXString(_ element: AXUIElement, attribute: String) -> String? {
         var valueRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, attribute as CFString, &valueRef) == .success else {
             return nil

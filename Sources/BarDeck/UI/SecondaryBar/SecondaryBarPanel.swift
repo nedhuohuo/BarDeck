@@ -2,10 +2,40 @@ import AppKit
 import BarDeckCore
 import SwiftUI
 
+/// 降低透明度模式下的动态不透明降级容器：
+/// 响应 `viewDidChangeEffectiveAppearance()` 实时刷新背景与描边语义色，确保深浅色切换零滞后（AC-14）
+private final class OpaqueFallbackContainerView: NSView {
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = ThemeTokens.panelCornerRadius
+        layer?.masksToBounds = true
+        applyDynamicColors()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        return nil
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyDynamicColors()
+    }
+
+    private func applyDynamicColors() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+            layer?.borderWidth = ThemeTokens.borderLineWidth
+            layer?.borderColor = NSColor.separatorColor.cgColor
+        }
+    }
+}
+
 /// 二级悬浮条底层无焦点面板：
 /// - 仅此功能悬浮层使用 macOS 26 原生 `NSGlassEffectView`（`.regular`, `cornerRadius = 14`）
-/// - 当系统开启「降低透明度」时自动切换为 100% 不透明系统底色 + 1px 实体边框
-/// - 支持 Esc 收起与点击面板外部自动收起
+/// - 当系统开启「降低透明度」时自动切换为响应深浅色变化的 100% 不透明系统容器
+/// - 支持外部点击与 Esc 收起（非激活态 Esc 由协调器临时注册 Carbon 热键配合本地监听共同保障）
 @MainActor
 final class SecondaryBarPanel: NSPanel {
     var onDismissRequested: (() -> Void)?
@@ -158,7 +188,7 @@ final class SecondaryBarPanel: NSPanel {
         hosting.frame = bounds
 
         if ThemeTokens.reduceTransparency {
-            let opaqueContainer = makeOpaqueFallbackContainer(frame: bounds)
+            let opaqueContainer = OpaqueFallbackContainerView(frame: bounds)
             opaqueContainer.addSubview(hosting)
             contentView = opaqueContainer
             return
@@ -171,22 +201,10 @@ final class SecondaryBarPanel: NSPanel {
             glassView.contentView = hosting
             contentView = glassView
         } else {
-            let opaqueContainer = makeOpaqueFallbackContainer(frame: bounds)
+            let opaqueContainer = OpaqueFallbackContainerView(frame: bounds)
             opaqueContainer.addSubview(hosting)
             contentView = opaqueContainer
         }
-    }
-
-    /// 降低透明度模式降级底面：100% 不透明系统表面底色 + 1px 实体描边
-    private func makeOpaqueFallbackContainer(frame: CGRect) -> NSView {
-        let container = NSView(frame: frame)
-        container.wantsLayer = true
-        container.layer?.cornerRadius = ThemeTokens.panelCornerRadius
-        container.layer?.masksToBounds = true
-        container.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
-        container.layer?.borderWidth = ThemeTokens.borderLineWidth
-        container.layer?.borderColor = NSColor.separatorColor.cgColor
-        return container
     }
 
     private func installDismissMonitors() {
@@ -227,7 +245,6 @@ final class SecondaryBarPanel: NSPanel {
         if frame.contains(screenPoint) {
             return
         }
-        // 点击触发图标本身交给 StatusBarManager 自己处理切换，不在此重复关闭
         if let triggerFrame = triggerWindowFrameProvider?(),
            triggerFrame.insetBy(dx: -2, dy: -2).contains(screenPoint) {
             return

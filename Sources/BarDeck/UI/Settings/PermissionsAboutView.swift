@@ -197,10 +197,18 @@ struct PermissionsAboutView: View {
             Divider()
 
             HStack(alignment: .top) {
-                Button("重置所有配置…") {
-                    showResetConfirmAlert = true
+                VStack(alignment: .leading, spacing: 4) {
+                    Button("重置所有配置…") {
+                        showResetConfirmAlert = true
+                    }
+                    .buttonStyle(.bordered)
+
+                    if let resetError = controller.resetFeedbackError {
+                        Text(resetError)
+                            .font(.caption2)
+                            .foregroundStyle(ThemeTokens.statusDangerFg)
+                    }
                 }
-                .buttonStyle(.bordered)
 
                 Spacer()
 

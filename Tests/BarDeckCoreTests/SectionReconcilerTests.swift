@@ -296,5 +296,162 @@ final class SectionReconcilerTests: XCTestCase {
         XCTAssertTrue(SectionReconciler.isSystemLockedItem(cgWindowName: "AudioVideoModule", ownerName: "ControlCenter", bundleIdentifier: nil))
         XCTAssertTrue(SectionReconciler.isSystemLockedItem(cgWindowName: nil, ownerName: "Spotlight", bundleIdentifier: "com.apple.Spotlight"))
         XCTAssertFalse(SectionReconciler.isSystemLockedItem(cgWindowName: "Item-0", ownerName: "ControlCenter", bundleIdentifier: "com.tencent.xinWeChat"))
+        // 第三方应用即便窗口名碰巧与系统模块同名也不得被误锁
+        XCTAssertFalse(SectionReconciler.isSystemLockedItem(cgWindowName: "Battery", ownerName: "MyBatteryApp", bundleIdentifier: "com.thirdparty.battery"))
+    }
+
+    func testThirdPartyNonGenericWindowNameIsNotHijackedAsControlCenter() {
+        let normalized = SectionReconciler.normalize(rawItems: [
+            RawScannedMenuBarItem(
+                windowID: 301,
+                ownerPID: 600,
+                ownerName: "CustomMenuApp",
+                bundleIdentifier: "com.thirdparty.custommenu",
+                cgWindowName: "MainStatusWidget",
+                axTitle: nil,
+                axIdentifier: "mainStatus",
+                appDisplayName: "CustomMenuApp",
+                bounds: CGRect(x: 500, y: 0, width: 28, height: 24)
+            )
+        ])
+
+        XCTAssertEqual(normalized.count, 1)
+        XCTAssertEqual(normalized[0].itemKey, "com.thirdparty.custommenu::id::mainStatus")
+        XCTAssertFalse(normalized[0].itemKey.hasPrefix("system.cc."))
+        XCTAssertFalse(normalized[0].isSystemLocked)
+    }
+
+    func testVolatileAXIdentifiersWithSpacesDigitsParensOrPlusFallbackToSlot() {
+        let normalized = SectionReconciler.normalize(rawItems: [
+            RawScannedMenuBarItem(
+                windowID: 401,
+                ownerPID: 700,
+                ownerName: "ControlCenter",
+                bundleIdentifier: "com.chat.app1",
+                cgWindowName: "Item-0",
+                axTitle: nil,
+                axIdentifier: "WeChat 99+",
+                appDisplayName: "Chat1",
+                bounds: CGRect(x: 410, y: 0, width: 38, height: 24)
+            ),
+            RawScannedMenuBarItem(
+                windowID: 402,
+                ownerPID: 701,
+                ownerName: "ControlCenter",
+                bundleIdentifier: "com.chat.app2",
+                cgWindowName: "Item-0",
+                axTitle: nil,
+                axIdentifier: "Messages (3)",
+                appDisplayName: "Chat2",
+                bounds: CGRect(x: 460, y: 0, width: 38, height: 24)
+            ),
+            RawScannedMenuBarItem(
+                windowID: 403,
+                ownerPID: 702,
+                ownerName: "ControlCenter",
+                bundleIdentifier: "com.chat.app3",
+                cgWindowName: "Item-0",
+                axTitle: nil,
+                axIdentifier: "Badge42",
+                appDisplayName: "Chat3",
+                bounds: CGRect(x: 510, y: 0, width: 38, height: 24)
+            )
+        ])
+
+        XCTAssertEqual(normalized.map(\.itemKey), [
+            "com.chat.app1::slot::0",
+            "com.chat.app2::slot::0",
+            "com.chat.app3::slot::0"
+        ])
+    }
+
+    func testStraddlingSeparatorUsesMidXAndCrossSectionAppendsToEnd() {
+        // triggerMinX = 1000
+        // itemA: minX=988, width=30 -> midX=1003 >= 1000 => .visible
+        // itemB: minX=980, width=30 -> midX=995  < 1000 => .secondary（曾为 .visible orderIndex=0，应追加至末尾而非插队到首位）
+        // itemC: minX=700, width=28 -> .secondary（原 orderIndex=0）
+        let scanned = SectionReconciler.normalize(rawItems: [
+            RawScannedMenuBarItem(
+                windowID: 501,
+                ownerPID: 801,
+                ownerName: "ControlCenter",
+                bundleIdentifier: "com.test.a",
+                cgWindowName: "Item-0",
+                axTitle: nil,
+                axIdentifier: "a",
+                appDisplayName: "App A",
+                bounds: CGRect(x: 988, y: 0, width: 30, height: 24)
+            ),
+            RawScannedMenuBarItem(
+                windowID: 502,
+                ownerPID: 802,
+                ownerName: "ControlCenter",
+                bundleIdentifier: "com.test.b",
+                cgWindowName: "Item-0",
+                axTitle: nil,
+                axIdentifier: "b",
+                appDisplayName: "App B",
+                bounds: CGRect(x: 980, y: 0, width: 30, height: 24)
+            ),
+            RawScannedMenuBarItem(
+                windowID: 503,
+                ownerPID: 803,
+                ownerName: "ControlCenter",
+                bundleIdentifier: "com.test.c",
+                cgWindowName: "Item-0",
+                axTitle: nil,
+                axIdentifier: "c",
+                appDisplayName: "App C",
+                bounds: CGRect(x: 700, y: 0, width: 28, height: 24)
+            )
+        ])
+
+        let persisted: [MenuBarItemConfig] = [
+            MenuBarItemConfig(itemKey: "com.test.b::id::b", appName: "App B", section: .visible, orderIndex: 0),
+            MenuBarItemConfig(itemKey: "com.test.c::id::c", appName: "App C", section: .secondary, orderIndex: 0)
+        ]
+
+        let reconciled = SectionReconciler.reconcile(
+            scanned: scanned,
+            persisted: persisted,
+            triggerMinX: 1000.0,
+            ownWindowIDs: []
+        )
+
+        XCTAssertEqual(reconciled.visibleItems.map(\.itemKey), ["com.test.a::id::a"])
+        XCTAssertEqual(reconciled.secondaryItems.map(\.itemKey), [
+            "com.test.c::id::c",
+            "com.test.b::id::b"
+        ])
+
+        // 持久化配置中的顺序也应把跨区新来的 App B 排在末尾
+        let persistedSecondaryOrder = reconciled.updatedPersistedConfigs
+            .filter { $0.section == .secondary }
+            .sorted { $0.orderIndex < $1.orderIndex }
+            .map(\.itemKey)
+        XCTAssertEqual(persistedSecondaryOrder, [
+            "com.test.c::id::c",
+            "com.test.b::id::b"
+        ])
+    }
+
+    func testMovingVisibleNonLockedItemViaLogicalMoveIsRejected() {
+        let configs: [MenuBarItemConfig] = [
+            MenuBarItemConfig(
+                itemKey: "com.clash.verge::id::main",
+                appName: "Clash Verge",
+                section: .visible,
+                orderIndex: 0,
+                isSystemLocked: false
+            )
+        ]
+
+        let result = SectionReconciler.moveItem(
+            itemKey: "com.clash.verge::id::main",
+            to: .secondary,
+            at: 0,
+            in: configs
+        )
+        XCTAssertEqual(result, .failure(.visibleSectionIsPhysicallyManaged))
     }
 }

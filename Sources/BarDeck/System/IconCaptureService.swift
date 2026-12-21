@@ -13,29 +13,62 @@ struct CapturedMenuBarIcon {
     let state: IconCaptureState
 }
 
+/// 单帧抓图任务返回载体（携带是否触发了屏幕录制权限拒绝信号）
+private struct SingleFrameCaptureOutcome {
+    let icon: CapturedMenuBarIcon
+    let isPermissionDeniedError: Bool
+}
+
 /// 按需并发单帧抓图服务：
 /// - 严格零 `SCStream` 常驻录屏流，仅调用 `SCScreenshotManager.captureImage`
 /// - 严格零磁盘写入，所有图像仅存内存
-/// - 遇 `_HIHideMenuBar=1` 自动隐藏态先短暂唤出菜单栏，再用 `withTaskGroup` 并发抓取所有二级栏项后立即复原光标
+/// - 单飞串行化保护，杜绝并发抓图互相踩踏自动隐藏光标位置与迟到回写缓存
 @MainActor
 final class IconCaptureService {
+    private nonisolated static let singleFrameTimeoutNs: UInt64 = 300_000_000
+    private nonisolated static let batchTimeoutNs: UInt64 = 900_000_000
+
+    /// 当 ScreenCaptureKit 返回 TCC 拒绝/权限异常时回调通知协调器立即复检权限态
+    var onPermissionDenied: (() -> Void)?
+
     private let permissionService: PermissionService
     private(set) var cache: [String: CapturedMenuBarIcon] = [:]
+    private var inFlightCaptureTask: Task<[String: CapturedMenuBarIcon]?, Never>?
+    private var captureGeneration: UInt64 = 0
 
     init(permissionService: PermissionService) {
         self.permissionService = permissionService
     }
 
-    /// 收起二级悬浮条或退出时立即释放全部内存图像引用
+    /// 取消任何在途抓图任务（收起悬浮条、关闭设置窗或新扫描前调用）
+    func cancelInFlightCapture() {
+        captureGeneration &+= 1
+        inFlightCaptureTask?.cancel()
+        inFlightCaptureTask = nil
+    }
+
+    /// 收起二级悬浮条或退出时取消在途抓图并立即释放全部内存图像引用
     func clearCache() {
+        cancelInFlightCapture()
         cache.removeAll()
     }
 
-    /// 并发单帧抓取指定 `.secondary` 状态栏图标集合，更新纯内存缓存并返回最新映射
+    /// 单飞并发单帧抓取指定状态栏图标集合；被取消时返回 `nil` 且绝不回写缓存
     func captureSecondaryItems(
         _ items: [ScannedMenuBarItem],
         geometry: ScreenMenuBarGeometry
-    ) async -> [String: CapturedMenuBarIcon] {
+    ) async -> [String: CapturedMenuBarIcon]? {
+        // 先取消并等待旧在途抓图完成光标复原，杜绝两次抓图互相踩踏光标
+        if let previousTask = inFlightCaptureTask {
+            captureGeneration &+= 1
+            previousTask.cancel()
+            _ = await previousTask.value
+            inFlightCaptureTask = nil
+        }
+
+        guard !Task.isCancelled else {
+            return nil
+        }
         guard !items.isEmpty else {
             cache.removeAll()
             return [:]
@@ -45,9 +78,41 @@ final class IconCaptureService {
             return [:]
         }
 
+        captureGeneration &+= 1
+        let myGeneration = captureGeneration
+
+        let task = Task<[String: CapturedMenuBarIcon]?, Never> { @MainActor [weak self] in
+            guard let self else { return nil }
+            return await self.performSingleFlightCapture(
+                items: items,
+                geometry: geometry,
+                generation: myGeneration
+            )
+        }
+        inFlightCaptureTask = task
+        let result = await task.value
+        if captureGeneration == myGeneration {
+            inFlightCaptureTask = nil
+        }
+        return result
+    }
+
+    private func performSingleFlightCapture(
+        items: [ScannedMenuBarItem],
+        geometry: ScreenMenuBarGeometry,
+        generation: UInt64
+    ) async -> [String: CapturedMenuBarIcon]? {
+        guard !Task.isCancelled, generation == captureGeneration else {
+            return nil
+        }
+
         let revealToken = await permissionService.ensureMenuBarRevealedIfNeeded(geometry: geometry, timeoutMs: 350)
         defer {
             permissionService.restoreCursor(from: revealToken)
+        }
+
+        guard !Task.isCancelled, generation == captureGeneration else {
+            return nil
         }
 
         let shareableWindows: [UInt32: SCWindow]
@@ -59,35 +124,75 @@ final class IconCaptureService {
             }
             shareableWindows = windowMap
         } catch {
+            if Self.isPermissionError(error) {
+                onPermissionDenied?()
+            }
+            guard !Task.isCancelled, generation == captureGeneration else {
+                return nil
+            }
             let failedMap = buildFallbackResults(for: items, state: .failed)
             cache = failedMap
             return failedMap
         }
 
+        guard !Task.isCancelled, generation == captureGeneration else {
+            return nil
+        }
+
         let scale = max(1.0, geometry.backingScaleFactor)
         var capturedResults: [String: CapturedMenuBarIcon] = [:]
+        var hitPermissionError = false
+        let batchDeadline = Date().addingTimeInterval(Double(Self.batchTimeoutNs) / 1_000_000_000.0)
 
-        await withTaskGroup(of: CapturedMenuBarIcon.self) { group in
+        await withTaskGroup(of: SingleFrameCaptureOutcome.self) { group in
             for item in items {
                 let matchedWindow = shareableWindows[item.windowID]
-                let logicalWidth = max(18.0, Double(item.bounds.width))
-                let logicalHeight = max(18.0, Double(item.bounds.height))
+                let logicalWidth = Double(item.bounds.width)
+                let logicalHeight = Double(item.bounds.height)
                 let itemKey = item.itemKey
 
                 group.addTask {
-                    await Self.captureSingleIcon(
+                    await Self.captureSingleIconWithTimeout(
                         itemKey: itemKey,
                         scWindow: matchedWindow,
                         logicalWidth: logicalWidth,
                         logicalHeight: logicalHeight,
-                        scale: scale
+                        scale: scale,
+                        timeoutNs: Self.singleFrameTimeoutNs
                     )
                 }
             }
 
-            for await icon in group {
-                capturedResults[icon.itemKey] = icon
+            for await outcome in group {
+                if outcome.isPermissionDeniedError {
+                    hitPermissionError = true
+                }
+                capturedResults[outcome.icon.itemKey] = outcome.icon
+                if Task.isCancelled || Date() >= batchDeadline {
+                    group.cancelAll()
+                    break
+                }
             }
+        }
+
+        if hitPermissionError {
+            onPermissionDenied?()
+        }
+
+        // 严格防回写：若期间已被取消、收起悬浮条或开启了新一轮抓图，丢弃迟到结果
+        guard !Task.isCancelled, generation == captureGeneration else {
+            return nil
+        }
+
+        // 未完成项补齐为 blankFallback 避免 UI 遗漏
+        for item in items where capturedResults[item.itemKey] == nil {
+            capturedResults[item.itemKey] = CapturedMenuBarIcon(
+                itemKey: item.itemKey,
+                image: nil,
+                logicalWidth: Double(item.bounds.width),
+                logicalHeight: Double(item.bounds.height),
+                state: .blankFallback
+            )
         }
 
         cache = capturedResults
@@ -103,12 +208,66 @@ final class IconCaptureService {
             results[item.itemKey] = CapturedMenuBarIcon(
                 itemKey: item.itemKey,
                 image: nil,
-                logicalWidth: max(18.0, Double(item.bounds.width)),
-                logicalHeight: max(18.0, Double(item.bounds.height)),
+                logicalWidth: Double(item.bounds.width),
+                logicalHeight: Double(item.bounds.height),
                 state: state
             )
         }
         return results
+    }
+
+    /// 单帧超时保护封装（避免单个窗口抓图挂起拖垮整批）
+    private nonisolated static func captureSingleIconWithTimeout(
+        itemKey: String,
+        scWindow: SCWindow?,
+        logicalWidth: Double,
+        logicalHeight: Double,
+        scale: Double,
+        timeoutNs: UInt64
+    ) async -> SingleFrameCaptureOutcome {
+        guard !Task.isCancelled else {
+            return SingleFrameCaptureOutcome(
+                icon: CapturedMenuBarIcon(
+                    itemKey: itemKey,
+                    image: nil,
+                    logicalWidth: logicalWidth,
+                    logicalHeight: logicalHeight,
+                    state: .blankFallback
+                ),
+                isPermissionDeniedError: false
+            )
+        }
+
+        let fallbackOutcome = SingleFrameCaptureOutcome(
+            icon: CapturedMenuBarIcon(
+                itemKey: itemKey,
+                image: nil,
+                logicalWidth: logicalWidth,
+                logicalHeight: logicalHeight,
+                state: .blankFallback
+            ),
+            isPermissionDeniedError: false
+        )
+
+        return await withTaskGroup(of: SingleFrameCaptureOutcome?.self) { group in
+            group.addTask {
+                await captureSingleIcon(
+                    itemKey: itemKey,
+                    scWindow: scWindow,
+                    logicalWidth: logicalWidth,
+                    logicalHeight: logicalHeight,
+                    scale: scale
+                )
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: timeoutNs)
+                return nil
+            }
+
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first ?? fallbackOutcome
+        }
     }
 
     /// 单个窗口的单帧独立抓图与内存空白帧校验（无任何文件写入）
@@ -118,14 +277,17 @@ final class IconCaptureService {
         logicalWidth: Double,
         logicalHeight: Double,
         scale: Double
-    ) async -> CapturedMenuBarIcon {
-        guard let scWindow else {
-            return CapturedMenuBarIcon(
-                itemKey: itemKey,
-                image: nil,
-                logicalWidth: logicalWidth,
-                logicalHeight: logicalHeight,
-                state: .blankFallback
+    ) async -> SingleFrameCaptureOutcome {
+        guard !Task.isCancelled, let scWindow, logicalWidth > 0.0, logicalHeight > 0.0 else {
+            return SingleFrameCaptureOutcome(
+                icon: CapturedMenuBarIcon(
+                    itemKey: itemKey,
+                    image: nil,
+                    logicalWidth: logicalWidth,
+                    logicalHeight: logicalHeight,
+                    state: .blankFallback
+                ),
+                isPermissionDeniedError: false
             )
         }
 
@@ -140,29 +302,48 @@ final class IconCaptureService {
         do {
             let cgImage = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
             let isValid = Self.isNonBlankIconImage(cgImage)
-            return CapturedMenuBarIcon(
-                itemKey: itemKey,
-                image: isValid ? cgImage : nil,
-                logicalWidth: logicalWidth,
-                logicalHeight: logicalHeight,
-                state: isValid ? .valid : .blankFallback
+            return SingleFrameCaptureOutcome(
+                icon: CapturedMenuBarIcon(
+                    itemKey: itemKey,
+                    image: isValid ? cgImage : nil,
+                    logicalWidth: logicalWidth,
+                    logicalHeight: logicalHeight,
+                    state: isValid ? .valid : .blankFallback
+                ),
+                isPermissionDeniedError: false
             )
         } catch {
-            return CapturedMenuBarIcon(
-                itemKey: itemKey,
-                image: nil,
-                logicalWidth: logicalWidth,
-                logicalHeight: logicalHeight,
-                state: .blankFallback
+            return SingleFrameCaptureOutcome(
+                icon: CapturedMenuBarIcon(
+                    itemKey: itemKey,
+                    image: nil,
+                    logicalWidth: logicalWidth,
+                    logicalHeight: logicalHeight,
+                    state: .blankFallback
+                ),
+                isPermissionDeniedError: Self.isPermissionError(error)
             )
         }
     }
 
-    /// 纯内存 RGBA 像素统计：非透明像素占比 >= 1% 且亮度标准差 >= 2.0 判定为有效非空白图标帧
+    /// 判断 ScreenCaptureKit 错误是否源于 TCC 权限被拒绝或撤销
+    private nonisolated static func isPermissionError(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        if nsError.domain == SCStreamErrorDomain {
+            // SCStreamError.userDeclined = -3801
+            return nsError.code == SCStreamError.userDeclined.rawValue
+        }
+        return false
+    }
+
+    /// 纯内存 RGBA 像素校验：
+    /// 全部 CGContext 构造、绘制与读取严格包入 `withUnsafeMutableBytes` 作用域内（消灭临时指针逃逸 UB），
+    /// 并委托 `BarDeckCore.IconPixelAnalyzer` 做中性灰 (128,128,128) 合成分析（浅色纯黑与深色纯白模板图均不误判）。
     private nonisolated static func isNonBlankIconImage(_ image: CGImage) -> Bool {
         let width = min(image.width, 96)
         let height = min(image.height, 48)
-        guard width > 0 && height > 0 else {
+        let pixelCount = width * height
+        guard width > 0 && height > 0 && pixelCount > 0 else {
             return false
         }
 
@@ -171,44 +352,32 @@ final class IconCaptureService {
         var buffer = [UInt8](repeating: 0, count: height * bytesPerRow)
         let colorSpace = CGColorSpaceCreateDeviceRGB()
 
-        guard let context = CGContext(
-            data: &buffer,
-            width: width,
-            height: height,
-            bitsPerComponent: 8,
-            bytesPerRow: bytesPerRow,
-            space: colorSpace,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else {
-            return false
-        }
-
-        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
-
-        let totalPixels = width * height
-        var nonTransparentCount = 0
-        var lumaSum = 0.0
-        var lumaSqSum = 0.0
-
-        for idx in 0..<totalPixels {
-            let base = idx * 4
-            let alpha = buffer[base + 3]
-            if alpha >= 16 {
-                nonTransparentCount += 1
+        return buffer.withUnsafeMutableBytes { rawBuffer -> Bool in
+            guard let baseAddress = rawBuffer.baseAddress else {
+                return false
             }
-            let r = Double(buffer[base])
-            let g = Double(buffer[base + 1])
-            let b = Double(buffer[base + 2])
-            let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
-            lumaSum += luma
-            lumaSqSum += luma * luma
+            guard let context = CGContext(
+                data: baseAddress,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: bytesPerRow,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else {
+                return false
+            }
+
+            let rect = CGRect(x: 0, y: 0, width: width, height: height)
+            context.clear(rect)
+            context.draw(image, in: rect)
+
+            let typedBuffer = rawBuffer.bindMemory(to: UInt8.self)
+            let metrics = IconPixelAnalyzer.analyzePremultipliedRGBA(
+                bytes: UnsafeBufferPointer(typedBuffer),
+                pixelCount: pixelCount
+            )
+            return metrics.isValidIconFrame
         }
-
-        let ratio = Double(nonTransparentCount) / Double(totalPixels)
-        let mean = lumaSum / Double(totalPixels)
-        let variance = max(0.0, (lumaSqSum / Double(totalPixels)) - (mean * mean))
-        let stdDev = sqrt(variance)
-
-        return ratio >= 0.01 && stdDev >= 2.0
     }
 }

@@ -81,11 +81,13 @@ public enum BarLayoutCalculator {
         capturedItemWidths: [Double]
     ) -> SecondaryBarLayoutResult {
         let screenWidth = Double(screenFrame.width)
-        let maxAllowedWidth = max(220.0, min(screenWidth - 48.0, maxPanelWidthCap))
+        // 严格守住左右 >= 12pt 屏边约束，窄屏不强拉最小宽度突破边界
+        let availableHorizontalWidth = max(minSlotWidth, screenWidth - screenHorizontalMargin * 2.0)
+        let maxAllowedWidth = min(availableHorizontalWidth, min(max(minSlotWidth, screenWidth - 48.0), maxPanelWidthCap))
 
-        // 空态胶囊（AC-09）：固定 44pt 紧凑高度
+        // 空态胶囊（AC-09）：固定 44pt 紧凑高度，宽度不突破屏幕左右 12pt 边距
         if capturedItemWidths.isEmpty {
-            let panelWidth = min(emptyCapsulePreferredWidth, max(220.0, screenWidth - screenHorizontalMargin * 2))
+            let panelWidth = min(emptyCapsulePreferredWidth, availableHorizontalWidth)
             let panelHeight = emptyCapsuleHeight
             let panelFrame = computeClampedFrame(
                 screenFrame: screenFrame,
@@ -104,7 +106,8 @@ public enum BarLayoutCalculator {
             )
         }
 
-        let maxIconAreaWidth = max(minSlotWidth, maxAllowedWidth - horizontalPadding * 2 - toolsAreaWidth)
+        let effectiveToolsWidth = min(toolsAreaWidth, max(0.0, maxAllowedWidth - horizontalPadding * 2.0 - minSlotWidth))
+        let maxIconAreaWidth = max(minSlotWidth, maxAllowedWidth - horizontalPadding * 2.0 - effectiveToolsWidth)
 
         // 流式折行排布
         var rows: [[SecondaryBarSlotLayout]] = []
@@ -142,7 +145,7 @@ public enum BarLayoutCalculator {
 
         let panelWidth = min(
             maxAllowedWidth,
-            actualIconAreaWidth + toolsAreaWidth + horizontalPadding * 2
+            actualIconAreaWidth + effectiveToolsWidth + horizontalPadding * 2
         )
         let panelHeight = visibleIconHeight + verticalPadding * 2
 

@@ -69,22 +69,30 @@ struct GeneralSettingsView: View {
                 Divider()
 
                 // 全局呼出快捷键（Carbon RegisterEventHotKey，零输入监控权限）
-                HStack(alignment: .center) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("全局呼出快捷键")
-                            .font(.body)
-                            .foregroundStyle(ThemeTokens.textPrimary)
-                        Text("在任意应用中快速呼出或收起二级悬浮条（需包含修饰键）")
-                            .font(.callout)
-                            .foregroundStyle(ThemeTokens.textSecondary)
-                    }
-                    Spacer()
-                    HotkeyRecorderView(
-                        combo: controller.preferences.toggleHotkey,
-                        onChange: { newCombo in
-                            controller.setToggleHotkey(newCombo)
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(alignment: .center) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("全局呼出快捷键")
+                                .font(.body)
+                                .foregroundStyle(ThemeTokens.textPrimary)
+                            Text("在任意应用中快速呼出或收起二级悬浮条（需包含修饰键，不支持 ⌘W / ⌘Q）")
+                                .font(.callout)
+                                .foregroundStyle(ThemeTokens.textSecondary)
                         }
-                    )
+                        Spacer()
+                        HotkeyRecorderView(
+                            combo: controller.preferences.toggleHotkey,
+                            onChange: { newCombo in
+                                controller.setToggleHotkey(newCombo)
+                            }
+                        )
+                    }
+
+                    if let hotkeyErr = controller.hotkeyRegistrationError {
+                        Text(hotkeyErr)
+                            .font(.callout)
+                            .foregroundStyle(ThemeTokens.statusDangerFg)
+                    }
                 }
 
                 Divider()
@@ -242,8 +250,24 @@ struct GeneralSettingsView: View {
                 )
             }
 
+            if controller.isSpacingSupported && controller.preferences.spacingPreset == .custom {
+                HStack(spacing: 8) {
+                    Image(systemName: "slider.horizontal.below.rectangle")
+                        .foregroundStyle(ThemeTokens.accentText)
+                    Text(controller.customSpacingValuesSummary ?? "当前系统存在非预设自定义间距，可切换档位或点击右上角恢复系统默认。")
+                        .font(.callout)
+                        .foregroundStyle(ThemeTokens.textSecondary)
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: ThemeTokens.chipCornerRadius)
+                        .fill(ThemeTokens.accentTint)
+                )
+            }
+
             HStack(spacing: 10) {
-                ForEach(SpacingPreset.allCases, id: \.self) { preset in
+                ForEach(SpacingPreset.selectablePresets, id: \.self) { preset in
                     spacingPresetOptionCard(preset)
                 }
             }
@@ -371,6 +395,25 @@ struct GeneralSettingsView: View {
     }
 }
 
+/// 轻量几何锚点视图：用于判断鼠标点击是否落在 `HotkeyRecorderView` 外部
+private struct RecorderBoundsAnchor: NSViewRepresentable {
+    let onViewReady: (NSView) -> Void
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        DispatchQueue.main.async {
+            onViewReady(view)
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        DispatchQueue.main.async {
+            onViewReady(nsView)
+        }
+    }
+}
+
 /// 全局快捷键录制器控件（160 × 28pt 圆角框；点击或按 Space 开始录制，Esc 取消，Delete / × 清除）
 struct HotkeyRecorderView: View {
     let combo: HotkeyCombo?
@@ -378,62 +421,85 @@ struct HotkeyRecorderView: View {
 
     @State private var isRecording = false
     @State private var keyMonitor: Any?
+    @State private var mouseMonitor: Any?
+    @State private var reservedHint: String?
+    @State private var anchorView: NSView?
 
     var body: some View {
-        HStack(spacing: 4) {
-            Button {
-                if isRecording {
-                    stopRecording()
-                } else {
-                    startRecording()
-                }
-            } label: {
-                HStack(spacing: 6) {
-                    if isRecording {
-                        Text("按下组合键…")
-                            .font(.callout)
-                            .foregroundStyle(Color.accentColor)
-                    } else if let combo {
-                        Text(combo.displayString)
-                            .font(.footnote.monospaced().weight(.semibold))
-                            .foregroundStyle(ThemeTokens.textPrimary)
-                    } else {
-                        Text("点击录制快捷键")
-                            .font(.callout)
-                            .foregroundStyle(ThemeTokens.textTertiary)
-                    }
-                }
-                .frame(maxWidth: .infinity)
-                .frame(height: 28)
-            }
-            .buttonStyle(.plain)
-
-            if combo != nil && !isRecording {
+        VStack(alignment: .trailing, spacing: 4) {
+            HStack(spacing: 4) {
                 Button {
-                    onChange(nil)
+                    if isRecording {
+                        stopRecording()
+                    } else {
+                        startRecording()
+                    }
                 } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 13))
-                        .foregroundStyle(ThemeTokens.textSecondary)
+                    HStack(spacing: 6) {
+                        if isRecording {
+                            Text("按下组合键…")
+                                .font(.callout)
+                                .foregroundStyle(Color.accentColor)
+                        } else if let combo {
+                            Text(combo.displayString)
+                                .font(.footnote.monospaced().weight(.semibold))
+                                .foregroundStyle(ThemeTokens.textPrimary)
+                        } else {
+                            Text("点击录制快捷键")
+                                .font(.callout)
+                                .foregroundStyle(ThemeTokens.textTertiary)
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 28)
                 }
                 .buttonStyle(.plain)
-                .padding(.trailing, 6)
-                .accessibilityLabel("清除快捷键")
+
+                if combo != nil && !isRecording {
+                    Button {
+                        reservedHint = nil
+                        onChange(nil)
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 13))
+                            .foregroundStyle(ThemeTokens.textSecondary)
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.trailing, 6)
+                    .accessibilityLabel("清除快捷键")
+                }
+            }
+            .frame(width: 160, height: 28)
+            .background(
+                RecorderBoundsAnchor { view in
+                    anchorView = view
+                }
+            )
+            .background(
+                RoundedRectangle(cornerRadius: ThemeTokens.chipCornerRadius)
+                    .fill(isRecording ? ThemeTokens.accentTint : ThemeTokens.surfaceCardInset)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: ThemeTokens.chipCornerRadius)
+                    .strokeBorder(
+                        isRecording ? Color.accentColor : ThemeTokens.borderSeparator,
+                        lineWidth: isRecording ? 1.5 : 1
+                    )
+            )
+
+            if let reservedHint {
+                Text(reservedHint)
+                    .font(.caption2)
+                    .foregroundStyle(ThemeTokens.statusWarningFg)
             }
         }
-        .frame(width: 160, height: 28)
-        .background(
-            RoundedRectangle(cornerRadius: ThemeTokens.chipCornerRadius)
-                .fill(isRecording ? ThemeTokens.accentTint : ThemeTokens.surfaceCardInset)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: ThemeTokens.chipCornerRadius)
-                .strokeBorder(
-                    isRecording ? Color.accentColor : ThemeTokens.borderSeparator,
-                    lineWidth: isRecording ? 1.5 : 1
-                )
-        )
         .onDisappear {
+            stopRecording()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { _ in
+            stopRecording()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
             stopRecording()
         }
         .accessibilityElement(children: .combine)
@@ -444,29 +510,56 @@ struct HotkeyRecorderView: View {
 
     private func startRecording() {
         stopRecording()
+        reservedHint = nil
         isRecording = true
 
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            guard isRecording else { return event }
+
             // Esc 取消录制
             if event.keyCode == 53 {
                 stopRecording()
                 return nil
             }
-            // 无修饰键的 Backspace / Forward Delete 清除已设快捷键
+
             let cleanFlags = event.modifierFlags.intersection([.command, .option, .control, .shift])
+
+            // 无修饰键的 Backspace / Forward Delete 清除已设快捷键
             if cleanFlags.isEmpty && (event.keyCode == 51 || event.keyCode == 117) {
                 onChange(nil)
                 stopRecording()
                 return nil
             }
 
+            // 禁止将系统标准窗口关闭 ⌘W（13）或退出 ⌘Q（12）误录为全局热键
+            if cleanFlags == .command && (event.keyCode == 13 || event.keyCode == 12) {
+                reservedHint = "⌘W / ⌘Q 为系统保留快捷键"
+                return nil
+            }
+
             let carbonModifiers = convertToCarbonModifiers(cleanFlags)
             let recorded = HotkeyCombo(keyCode: UInt32(event.keyCode), carbonModifiers: carbonModifiers)
             if recorded.isValidGlobalShortcut {
+                reservedHint = nil
                 onChange(recorded)
                 stopRecording()
+            } else {
+                reservedHint = "请搭配 ⌃ / ⌥ / ⇧ / ⌘ 修饰键"
             }
             return nil
+        }
+
+        // 点击录制框外任意位置立即结束录制并卸载本地键盘监听，杜绝吞键泄漏
+        mouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { event in
+            guard isRecording else { return event }
+            if let view = anchorView, event.window === view.window {
+                let localPoint = view.convert(event.locationInWindow, from: nil)
+                if view.bounds.contains(localPoint) {
+                    return event
+                }
+            }
+            stopRecording()
+            return event
         }
     }
 
@@ -475,6 +568,10 @@ struct HotkeyRecorderView: View {
         if let monitor = keyMonitor {
             NSEvent.removeMonitor(monitor)
             keyMonitor = nil
+        }
+        if let monitor = mouseMonitor {
+            NSEvent.removeMonitor(monitor)
+            mouseMonitor = nil
         }
     }
 

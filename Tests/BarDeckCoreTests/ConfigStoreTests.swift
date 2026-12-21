@@ -85,6 +85,48 @@ final class ConfigStoreTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: configURL.path))
     }
 
+    func testOverwriteExistingConfigUsesReplaceItemAtCleanly() throws {
+        guard let dir = tempDirectory else {
+            XCTFail("Temp directory unavailable")
+            return
+        }
+        let configURL = dir.appendingPathComponent("config.json")
+        let store = ConfigStore(fileURL: configURL)
+
+        var first = BarDeckConfigDocument()
+        first.preferences.triggerIconStyle = .dots
+        try store.save(first)
+
+        var second = first
+        second.preferences.triggerIconStyle = .grid
+        second.preferences.hoverToExpand = true
+        try store.save(second)
+
+        let loaded = try store.load()
+        XCTAssertEqual(loaded, second)
+    }
+
+    func testCorruptedJSONIsBackedUpBeforeFallingBackToDefault() throws {
+        guard let dir = tempDirectory else {
+            XCTFail("Temp directory unavailable")
+            return
+        }
+        let configURL = dir.appendingPathComponent("config.json")
+        let badPayload = "{ not valid json"
+        try Data(badPayload.utf8).write(to: configURL)
+
+        let store = ConfigStore(fileURL: configURL)
+        let outcome = store.loadOrBackupCorrupted()
+
+        XCTAssertEqual(outcome.document, .default)
+        XCTAssertEqual(outcome.corruptedBackupURL, store.corruptedBackupURL)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: configURL.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: store.corruptedBackupURL.path))
+
+        let backedUpText = try String(contentsOf: store.corruptedBackupURL, encoding: .utf8)
+        XCTAssertEqual(backedUpText, badPayload)
+    }
+
     func testOperationalModeStateMachine() {
         let blocked1 = PermissionSnapshot(accessibilityTrusted: false, screenRecordingGranted: false)
         XCTAssertEqual(blocked1.operationalMode, .blockedOnboarding)

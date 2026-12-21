@@ -53,6 +53,8 @@ private struct FlowWrapLayout: Layout {
 
 /// 分组管理页（Tab 1，默认首页）
 struct GroupingSettingsView: View {
+    private static let dragPayloadPrefix = "bardeck-item:"
+
     @ObservedObject var controller: BarDeckController
 
     @State private var showUnmanagedHelpPopover = false
@@ -60,6 +62,7 @@ struct GroupingSettingsView: View {
     @State private var isSecondaryZoneTargeted = false
     @State private var isHiddenZoneTargeted = false
     @State private var isVisibleZoneTargeted = false
+    @State private var dragEndMouseMonitor: Any?
 
     var body: some View {
         ScrollView {
@@ -101,7 +104,18 @@ struct GroupingSettingsView: View {
             .padding(ThemeTokens.windowPadding)
         }
         .background(ThemeTokens.surfaceWindow)
-        .sheet(item: $controller.promoteToVisibleItem) { item in
+        .onDisappear {
+            clearDragState()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
+            clearDragState()
+        }
+        .sheet(
+            item: $controller.promoteToVisibleItem,
+            onDismiss: {
+                controller.handlePromoteSheetDismissed()
+            }
+        ) { item in
             PromoteToVisibleGuideSheet(
                 item: item,
                 onComplete: { controller.finishPromoteToVisible() },
@@ -399,8 +413,9 @@ struct GroupingSettingsView: View {
                                 }
                             )
                             .onDrag {
-                                draggingItemKey = item.itemKey
-                                return NSItemProvider(object: item.itemKey as NSString)
+                                beginDragState(for: item.itemKey)
+                                let payload = "\(Self.dragPayloadPrefix)\(item.itemKey)"
+                                return NSItemProvider(object: payload as NSString)
                             }
                             .onDrop(of: [.plainText], isTargeted: nil) { providers in
                                 handleDropOntoSection(providers: providers, targetSection: section, targetIndex: index)
@@ -449,24 +464,45 @@ struct GroupingSettingsView: View {
             .background(Capsule().fill(ThemeTokens.surfaceCardInset))
     }
 
+    private func beginDragState(for itemKey: String) {
+        clearDragState()
+        draggingItemKey = itemKey
+        // 拖拽取消（松手在目标区外）不会触发 onDrop，监听 mouseUp 兜底清零拖拽高亮状态
+        dragEndMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseUp) { event in
+            DispatchQueue.main.async {
+                clearDragState()
+            }
+            return event
+        }
+    }
+
+    private func clearDragState() {
+        draggingItemKey = nil
+        if let monitor = dragEndMouseMonitor {
+            NSEvent.removeMonitor(monitor)
+            dragEndMouseMonitor = nil
+        }
+    }
+
+    /// 严格仅接受带 `"bardeck-item:"` 内部前缀的拖拽负载，拒绝外部任意 `.plainText` 劫持旧拖拽状态
     private func handleDropOntoSection(
         providers: [NSItemProvider],
         targetSection: MenuBarSection,
         targetIndex: Int?
     ) -> Bool {
-        if let activeKey = draggingItemKey {
-            draggingItemKey = nil
-            controller.moveItem(itemKey: activeKey, to: targetSection, at: targetIndex)
-            return true
-        }
-
+        clearDragState()
         guard let provider = providers.first(where: { $0.canLoadObject(ofClass: NSString.self) }) else {
             return false
         }
         provider.loadObject(ofClass: NSString.self) { object, _ in
-            guard let key = object as? String else { return }
+            guard let raw = object as? String,
+                  raw.hasPrefix(Self.dragPayloadPrefix) else {
+                return
+            }
+            let itemKey = String(raw.dropFirst(Self.dragPayloadPrefix.count))
+            guard !itemKey.isEmpty else { return }
             Task { @MainActor in
-                controller.moveItem(itemKey: key, to: targetSection, at: targetIndex)
+                controller.moveItem(itemKey: itemKey, to: targetSection, at: targetIndex)
             }
         }
         return true

@@ -101,17 +101,10 @@ final class PermissionService {
         onboardingPollTimer = nil
     }
 
-    /// 读取指定屏幕（默认主屏）的菜单栏高度与刘海几何信息
-    func readScreenGeometry(for targetScreen: NSScreen? = nil) -> ScreenMenuBarGeometry {
-        let screen = targetScreen ?? NSScreen.main ?? NSScreen.screens.first
-        guard let screen else {
-            return ScreenMenuBarGeometry(
-                screenFrame: CGRect(x: 0, y: 0, width: 1512, height: 982),
-                menuBarHeight: 37.0,
-                visibleRightMinX: 0.0,
-                notchRangeX: nil,
-                backingScaleFactor: 2.0
-            )
+    /// 读取指定屏幕（默认主屏）的菜单栏高度与刘海几何信息；无可用显示器时返回 `nil`，绝不编造假尺寸
+    func readScreenGeometry(for targetScreen: NSScreen? = nil) -> ScreenMenuBarGeometry? {
+        guard let screen = targetScreen ?? NSScreen.main ?? NSScreen.screens.first else {
+            return nil
         }
 
         let frame = screen.frame
@@ -145,9 +138,16 @@ final class PermissionService {
         )
     }
 
-    /// 根据 AppKit 坐标点定位所属屏幕
+    /// 按闭区间定位包含指定 AppKit 坐标点的屏幕（兼容顶部边缘 `y == screen.frame.maxY`）
     func screen(containingAppKitPoint point: CGPoint) -> NSScreen? {
-        NSScreen.screens.first { $0.frame.contains(point) } ?? NSScreen.main ?? NSScreen.screens.first
+        for screen in NSScreen.screens {
+            let frame = screen.frame
+            if point.x >= frame.minX && point.x <= frame.maxX
+                && point.y >= frame.minY && point.y <= frame.maxY {
+                return screen
+            }
+        }
+        return nil
     }
 
     /// 采样顶部 Layer 25 状态栏窗口的最小 Y 坐标，用于判断是否处于自动隐藏收回态（`y < -2`）
@@ -180,16 +180,24 @@ final class PermissionService {
         return candidateYs[candidateYs.count / 2]
     }
 
-    /// 自动隐藏菜单栏模式下，先将光标移至屏幕右上安全角 `(maxX - 24, 1)` 唤出菜单栏（最多轮询 350ms）
+    /// 自动隐藏菜单栏模式下，先将光标移至目标屏 Quartz 真实顶边右上安全角唤出菜单栏（支持取消立即退出）
     func ensureMenuBarRevealedIfNeeded(geometry: ScreenMenuBarGeometry, timeoutMs: Int = 350) async -> MenuBarRevealToken {
+        guard !Task.isCancelled else {
+            return MenuBarRevealToken(didMoveCursor: false, savedCursorLocation: nil)
+        }
+
         let initialMinY = sampleTopMenuBarMinY()
         let isCurrentlyHidden = initialMinY.map { $0 < -2.0 } ?? false
         guard isMenuBarAutoHidden() && isCurrentlyHidden else {
             return MenuBarRevealToken(didMoveCursor: false, savedCursorLocation: nil)
         }
 
+        // 将目标屏顶边换算为 Quartz 全局坐标系顶边，兼容非顶对齐多显示器
+        let primaryMaxY = NSScreen.screens.first?.frame.maxY ?? geometry.screenFrame.maxY
+        let cgTopY = primaryMaxY - geometry.screenFrame.maxY + 1.0
+        let revealPoint = CGPoint(x: Double(geometry.screenFrame.maxX) - 24.0, y: Double(cgTopY))
+
         let savedLocation = CGEvent(source: nil)?.location
-        let revealPoint = CGPoint(x: Double(geometry.screenFrame.maxX) - 24.0, y: 1.0)
         CGWarpMouseCursorPosition(revealPoint)
         if let moveEvent = CGEvent(
             mouseEventSource: nil,
@@ -202,10 +210,18 @@ final class PermissionService {
 
         let deadline = Date().addingTimeInterval(Double(timeoutMs) / 1000.0)
         while Date() < deadline {
+            if Task.isCancelled {
+                break
+            }
             if let currentY = sampleTopMenuBarMinY(), currentY >= -2.0 {
                 break
             }
-            try? await Task.sleep(nanoseconds: 25_000_000)
+            do {
+                try await Task.sleep(nanoseconds: 25_000_000)
+            } catch {
+                // Task 被取消时立即跳出，避免在 @MainActor 上空转死循环
+                break
+            }
         }
 
         return MenuBarRevealToken(didMoveCursor: true, savedCursorLocation: savedLocation)
