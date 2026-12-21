@@ -220,6 +220,7 @@ struct SecondaryBarView: View {
         .padding(.horizontal, CGFloat(BarLayoutCalculator.horizontalPadding))
         .padding(.vertical, CGFloat(BarLayoutCalculator.verticalPadding))
         .focusable()
+        .focusEffectDisabled()
         .onKeyPress(.leftArrow) {
             moveFocus(delta: -1)
             return .handled
@@ -252,9 +253,11 @@ struct SecondaryBarView: View {
             ScrollView(.vertical, showsIndicators: true) {
                 rowsStack
             }
+            .focusEffectDisabled()
             .frame(maxHeight: CGFloat(BarLayoutCalculator.maxIconAreaHeight))
         } else {
             rowsStack
+                .focusEffectDisabled()
         }
     }
 

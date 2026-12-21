@@ -115,8 +115,12 @@ final class BarDeckController: ObservableObject {
         }
 
         let snapshot = resolvedPermissionService.currentSnapshot()
+        let ownBundleID = Bundle.main.bundleIdentifier ?? "com.bardeck.app"
+        let cleanedItems = loadOutcome.document.items.filter {
+            !SectionReconciler.isDirtyBarDeckConfigKey($0.itemKey, ownBundleID: ownBundleID)
+        }
         self.preferences = prefs
-        self.persistedConfigs = loadOutcome.document.items
+        self.persistedConfigs = cleanedItems
         self.permissionSnapshot = snapshot
         self.operationalMode = snapshot.operationalMode
         self.isSpacingSupported = spacingSupported
@@ -126,6 +130,9 @@ final class BarDeckController: ObservableObject {
         )
 
         bindServiceCallbacks()
+        if cleanedItems.count != loadOutcome.document.items.count {
+            saveConfigSilently()
+        }
     }
 
     // MARK: - 生命周期启动与安全退出
@@ -228,7 +235,7 @@ final class BarDeckController: ObservableObject {
 
     // MARK: - 核心触发入口（左键 / 快捷键 / 悬停）
 
-    func handlePrimaryToggle() {
+    func handlePrimaryToggle(activateKeyboardFocus: Bool = false) {
         guard !isTerminating else { return }
         syncPermissionsAndRuntimeState()
 
@@ -247,7 +254,7 @@ final class BarDeckController: ObservableObject {
             if isSecondaryBarOpen {
                 closeSecondaryBar()
             } else {
-                openSecondaryBar()
+                openSecondaryBar(activateKeyboardFocus: activateKeyboardFocus)
             }
         }
     }
@@ -316,24 +323,48 @@ final class BarDeckController: ObservableObject {
         guard !isTerminating, !Task.isCancelled else { return }
         syncPermissionsAndRuntimeState()
 
-        // 严逻辑 #6：取不到真实触发图标坐标或屏幕几何时 no-op 跳过对账与落盘，绝不编造假坐标
+        // 严逻辑 #6：若启动首帧窗口尚未完成布局，短暂等待一次布局 tick 后再查真实坐标；仍取不到则 no-op 跳过，绝不编造假坐标
+        if statusBarManager.triggerMinXInCG() == nil {
+            do {
+                try await Task.sleep(nanoseconds: 250_000_000)
+            } catch {
+                return
+            }
+            guard !isTerminating, !Task.isCancelled else { return }
+        }
         guard let geometry = currentActiveGeometry(),
               statusBarManager.triggerMinXInCG() != nil else {
             return
         }
 
-        let scanOutput = await scanner.scanAsync(accessibilityTrusted: permissionSnapshot.accessibilityTrusted)
+        // 每次扫描同步核验隐藏幕布是否紧贴 triggerItem 紧左侧（AC-15 插队自愈）
+        statusBarManager.ensureCurtainSnappedLeftOfTrigger()
+
+        let ownWindowIDsBefore = statusBarManager.ownWindowIDs()
+        let ownFramesBefore = statusBarManager.ownStatusItemFramesInCG()
+        let ownBundleID = Bundle.main.bundleIdentifier ?? "com.bardeck.app"
+
+        let scanOutput = await scanner.scanAsync(
+            accessibilityTrusted: permissionSnapshot.accessibilityTrusted,
+            ownWindowIDs: ownWindowIDsBefore,
+            ownFramesInCG: ownFramesBefore,
+            ownBundleID: ownBundleID
+        )
         guard !isTerminating, !Task.isCancelled else { return }
 
         guard let latestTriggerMinX = statusBarManager.triggerMinXInCG() else {
             return
         }
-        let ownWindowIDs = statusBarManager.ownWindowIDs()
+        let ownWindowIDs = ownWindowIDsBefore.union(statusBarManager.ownWindowIDs())
+        let ownFramesInCG = ownFramesBefore + statusBarManager.ownStatusItemFramesInCG()
         let reconciled = SectionReconciler.reconcile(
             scanned: scanOutput.items,
             persisted: persistedConfigs,
             triggerMinX: latestTriggerMinX,
-            ownWindowIDs: ownWindowIDs
+            ownWindowIDs: ownWindowIDs,
+            ownBundleID: ownBundleID,
+            ownFramesInCG: ownFramesInCG,
+            ownPID: Int32(getpid())
         )
 
         axElementsByKey = scanOutput.axElementsByKey
@@ -363,10 +394,10 @@ final class BarDeckController: ObservableObject {
 
     // MARK: - 二级悬浮条生命周期与单飞并发抓图刷新
 
-    func openSecondaryBar() {
+    func openSecondaryBar(activateKeyboardFocus: Bool = false) {
         guard !isTerminating else { return }
         guard operationalMode == .full else {
-            handlePrimaryToggle()
+            handlePrimaryToggle(activateKeyboardFocus: activateKeyboardFocus)
             return
         }
 
@@ -413,12 +444,17 @@ final class BarDeckController: ObservableObject {
             }
 
             let initialView = self.makeSecondaryBarView(layout: layout, backingScale: geometry.backingScaleFactor)
-            self.secondaryBarPanel.present(rootView: initialView, layout: layout)
+            self.secondaryBarPanel.present(
+                rootView: initialView,
+                layout: layout,
+                activateKeyboardFocus: activateKeyboardFocus
+            )
 
             if !self.secondaryItems.isEmpty {
                 let captured = await self.iconCaptureService.captureSecondaryItems(
                     self.secondaryItems,
-                    geometry: geometry
+                    geometry: geometry,
+                    allowCursorReveal: true
                 )
                 guard !self.isTerminating, !Task.isCancelled, self.isSecondaryBarOpen else { return }
                 if let captured {
@@ -427,7 +463,7 @@ final class BarDeckController: ObservableObject {
                 }
             }
 
-            // 悬浮条保持打开期间每 1.5s 轻量刷新，收起时立即取消确保待机 CPU ≈ 0%
+            // 悬浮条保持打开期间每 1.5s 轻量刷新，严禁在周期刷新中移动光标（allowCursorReveal = false，AC-16）
             while !Task.isCancelled && !self.isTerminating && self.isSecondaryBarOpen {
                 do {
                     try await Task.sleep(nanoseconds: 1_500_000_000)
@@ -446,7 +482,8 @@ final class BarDeckController: ObservableObject {
                 if !self.secondaryItems.isEmpty {
                     let refreshed = await self.iconCaptureService.captureSecondaryItems(
                         self.secondaryItems,
-                        geometry: activeGeo
+                        geometry: activeGeo,
+                        allowCursorReveal: false
                     )
                     guard !Task.isCancelled, !self.isTerminating, self.isSecondaryBarOpen else { break }
                     if let refreshed {
@@ -563,15 +600,19 @@ final class BarDeckController: ObservableObject {
 
         switch event.keyCode {
         case 123: // Left Arrow
+            secondaryBarPanel.activateKeyboardNavigationIfNeeded()
             secondaryBarNavigationState.moveHorizontal(delta: -1, itemCount: secondaryItems.count)
             return true
         case 124: // Right Arrow
+            secondaryBarPanel.activateKeyboardNavigationIfNeeded()
             secondaryBarNavigationState.moveHorizontal(delta: 1, itemCount: secondaryItems.count)
             return true
         case 126: // Up Arrow
+            secondaryBarPanel.activateKeyboardNavigationIfNeeded()
             secondaryBarNavigationState.moveVertical(rowDelta: -1, rows: layout.rows)
             return true
         case 125: // Down Arrow
+            secondaryBarPanel.activateKeyboardNavigationIfNeeded()
             secondaryBarNavigationState.moveVertical(rowDelta: 1, rows: layout.rows)
             return true
         case 36, 49: // Return / Space
@@ -964,7 +1005,8 @@ final class BarDeckController: ObservableObject {
 
     private func bindServiceCallbacks() {
         statusBarManager.onLeftClick = { [weak self] in
-            self?.handlePrimaryToggle()
+            // 鼠标点击触发图标呼出不抢键盘焦点（AC-16）
+            self?.handlePrimaryToggle(activateKeyboardFocus: false)
         }
         statusBarManager.onToggleInPlaceExpand = { [weak self] in
             self?.toggleInPlaceExpand()
@@ -980,7 +1022,8 @@ final class BarDeckController: ObservableObject {
         }
 
         hotkeyService.onTrigger = { [weak self] in
-            self?.handlePrimaryToggle()
+            // 全局快捷键呼出时允许接管面板键盘导航
+            self?.handlePrimaryToggle(activateKeyboardFocus: true)
         }
 
         iconCaptureService.onPermissionDenied = { [weak self] in

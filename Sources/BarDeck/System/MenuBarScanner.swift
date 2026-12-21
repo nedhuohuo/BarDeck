@@ -45,8 +45,13 @@ final class MenuBarScanner {
     private nonisolated static let axMatchTolerance: Double = 3.0
     nonisolated static let axMessagingTimeoutSeconds: Float = 0.15
 
-    /// 异步执行全量状态栏扫描（后台线程枚举 Layer 25 + AX，主线程装配已知 `bundleID` 的应用图标）
-    func scanAsync(accessibilityTrusted: Bool) async -> MenuBarScanOutput {
+    /// 异步执行全量状态栏扫描（后台线程枚举 Layer 25 + AX，并前置四重硬过滤排除 BarDeck 自身窗口）
+    func scanAsync(
+        accessibilityTrusted: Bool,
+        ownWindowIDs: Set<UInt32> = [],
+        ownFramesInCG: [CGRect] = [],
+        ownBundleID: String = Bundle.main.bundleIdentifier ?? "com.bardeck.app"
+    ) async -> MenuBarScanOutput {
         let workspaceApps = NSWorkspace.shared.runningApplications.map { app in
             WorkspaceAppSnapshot(
                 pid: app.processIdentifier,
@@ -54,11 +59,16 @@ final class MenuBarScanner {
                 localizedName: app.localizedName
             )
         }
+        let ownPID = Int32(getpid())
 
         let payload = await Task.detached(priority: .userInitiated) {
             Self.performDetachedScan(
                 accessibilityTrusted: accessibilityTrusted,
-                workspaceApps: workspaceApps
+                workspaceApps: workspaceApps,
+                ownWindowIDs: ownWindowIDs,
+                ownFramesInCG: ownFramesInCG,
+                ownBundleID: ownBundleID,
+                ownPID: ownPID
             )
         }.value
 
@@ -146,7 +156,11 @@ final class MenuBarScanner {
 
     private nonisolated static func performDetachedScan(
         accessibilityTrusted: Bool,
-        workspaceApps: [WorkspaceAppSnapshot]
+        workspaceApps: [WorkspaceAppSnapshot],
+        ownWindowIDs: Set<UInt32>,
+        ownFramesInCG: [CGRect],
+        ownBundleID: String,
+        ownPID: Int32
     ) -> DetachedScanPayload {
         guard let infoList = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] else {
             return DetachedScanPayload(items: [], axElementsByKey: [:])
@@ -158,6 +172,7 @@ final class MenuBarScanner {
 
         var rawItems: [RawScannedMenuBarItem] = []
         var axElementByWindowID: [UInt32: AXUIElement] = [:]
+        let lowerOwnBundleID = ownBundleID.lowercased()
 
         for entry in infoList {
             guard let layer = entry[kCGWindowLayer as String] as? Int, layer == 25 else {
@@ -180,12 +195,35 @@ final class MenuBarScanner {
                 continue
             }
 
+            // 四重硬过滤：排除超宽幕布占位窗（>= 1000pt）、自身窗口 ID、自身 PID、cgWindowName 含 com.bardeck. 及几何匹配项
+            if width >= 1000.0 || ownWindowIDs.contains(wid) {
+                continue
+            }
+
             let ownerPID = Int32((entry[kCGWindowOwnerPID as String] as? Int) ?? 0)
             let ownerName = (entry[kCGWindowOwnerName as String] as? String) ?? ""
             let cgWindowName = entry[kCGWindowName as String] as? String
 
+            if ownerPID == ownPID {
+                continue
+            }
+            if let cgName = cgWindowName, cgName.lowercased().contains("com.bardeck.") {
+                continue
+            }
+            let matchesOwnFrame = ownFramesInCG.contains { ownFrame in
+                abs(Double(bounds.minX - ownFrame.minX)) <= 4.0
+                    && abs(Double(bounds.width - ownFrame.width)) <= 4.0
+            }
+            if matchesOwnFrame {
+                continue
+            }
+
             // 严逻辑 #4：仅通过 AXExtrasMenuBar 唯一几何匹配归属，不做 AX 未命中按 ownerPID 猜归属
             let matchedAX = findUniqueAXMatch(for: bounds, in: axRecords)
+            if let matchedBundle = matchedAX?.bundleIdentifier,
+               matchedBundle.lowercased() == lowerOwnBundleID || matchedBundle.lowercased().contains("com.bardeck.") {
+                continue
+            }
 
             if let axElement = matchedAX?.element {
                 axElementByWindowID[wid] = axElement

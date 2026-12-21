@@ -490,4 +490,104 @@ final class SectionReconcilerTests: XCTestCase {
         XCTAssertFalse(normalized[1].itemKey.hasPrefix("system.cc."))
         XCTAssertFalse(normalized[1].isSystemLocked)
     }
+
+    func testFourLayerSelfFilterAndLegacyDirtyConfigCleanup() {
+        let scanned = SectionReconciler.normalize(rawItems: [
+            // 1. cgWindowName 含 com.bardeck.
+            RawScannedMenuBarItem(
+                windowID: 701,
+                ownerPID: 100,
+                ownerName: "Control Center",
+                bundleIdentifier: nil,
+                cgWindowName: "com.bardeck.statusitem.trigger",
+                axTitle: nil,
+                axIdentifier: nil,
+                appDisplayName: nil,
+                bounds: CGRect(x: 1100, y: 0, width: 42, height: 33)
+            ),
+            // 2. 超宽幕布占位窗（>= 1000pt）
+            RawScannedMenuBarItem(
+                windowID: 702,
+                ownerPID: 100,
+                ownerName: "Control Center",
+                bundleIdentifier: nil,
+                cgWindowName: nil,
+                axTitle: nil,
+                axIdentifier: nil,
+                appDisplayName: nil,
+                bounds: CGRect(x: -3916, y: 0, width: 5016, height: 33)
+            ),
+            // 3. 几何匹配 ownFramesInCG 的未命名自身窗口
+            RawScannedMenuBarItem(
+                windowID: 703,
+                ownerPID: 100,
+                ownerName: "Control Center",
+                bundleIdentifier: nil,
+                cgWindowName: nil,
+                axTitle: nil,
+                axIdentifier: nil,
+                appDisplayName: nil,
+                bounds: CGRect(x: 1101, y: 0, width: 41, height: 33)
+            ),
+            // 4. 正常第三方应用项（必须保留）
+            RawScannedMenuBarItem(
+                windowID: 704,
+                ownerPID: 555,
+                ownerName: "Control Center",
+                bundleIdentifier: "com.raycast.macos",
+                cgWindowName: "Item-0",
+                axTitle: nil,
+                axIdentifier: "tray",
+                appDisplayName: "Raycast",
+                bounds: CGRect(x: 700, y: 0, width: 28, height: 24)
+            )
+        ])
+
+        let dirtyPersisted: [MenuBarItemConfig] = [
+            MenuBarItemConfig(
+                itemKey: "system.cc.com.bardeck.app",
+                appName: "com.bardeck.app",
+                section: .secondary,
+                orderIndex: 0
+            ),
+            MenuBarItemConfig(
+                itemKey: "system.cc.com.bardeck.statusitem.trigger",
+                appName: "trigger",
+                section: .visible,
+                orderIndex: 0
+            ),
+            MenuBarItemConfig(
+                itemKey: "system.cc.com.bardeck.statusitem.curtain.1",
+                appName: "curtain",
+                section: .hidden,
+                orderIndex: 0
+            ),
+            MenuBarItemConfig(
+                itemKey: "com.valid.offline::slot::0",
+                appName: "Valid Offline App",
+                section: .secondary,
+                orderIndex: 1
+            )
+        ]
+
+        let reconciled = SectionReconciler.reconcile(
+            scanned: scanned,
+            persisted: dirtyPersisted,
+            triggerMinX: 1100.0,
+            ownWindowIDs: [],
+            ownBundleID: "com.bardeck.app",
+            ownFramesInCG: [CGRect(x: 1100, y: 0, width: 42, height: 33)],
+            ownPID: 9999
+        )
+
+        XCTAssertTrue(reconciled.visibleItems.isEmpty)
+        XCTAssertEqual(reconciled.secondaryItems.map(\.itemKey), ["com.raycast.macos::id::tray"])
+        XCTAssertTrue(reconciled.hiddenItems.isEmpty)
+
+        // 历史脏条目全部被清洗，合法离线记忆仍保留
+        let persistedKeys = reconciled.updatedPersistedConfigs.map(\.itemKey)
+        XCTAssertFalse(persistedKeys.contains { $0.lowercased().contains("com.bardeck.") })
+        XCTAssertTrue(persistedKeys.contains("com.valid.offline::slot::0"))
+        XCTAssertTrue(persistedKeys.contains("com.raycast.macos::id::tray"))
+    }
 }

@@ -53,10 +53,12 @@ final class IconCaptureService {
         cache.removeAll()
     }
 
-    /// 单飞并发单帧抓取指定状态栏图标集合；被取消时返回 `nil` 且绝不回写缓存
+    /// 单飞并发单帧抓取指定状态栏图标集合；被取消时返回 `nil` 且绝不回写缓存。
+    /// `allowCursorReveal`: 仅首次呼出与手动刷新为 `true`，1.5s 周期刷新传 `false`，杜绝悬浮条打开期间反复瞬移光标（AC-16）。
     func captureSecondaryItems(
         _ items: [ScannedMenuBarItem],
-        geometry: ScreenMenuBarGeometry
+        geometry: ScreenMenuBarGeometry,
+        allowCursorReveal: Bool = true
     ) async -> [String: CapturedMenuBarIcon]? {
         // 循环取消并等待全部前序在途抓图完成光标复原，杜绝并发抓图互相踩踏光标
         while let previousTask = inFlightCaptureTask {
@@ -92,7 +94,8 @@ final class IconCaptureService {
             return await self.performSingleFlightCapture(
                 items: items,
                 geometry: geometry,
-                generation: myGeneration
+                generation: myGeneration,
+                allowCursorReveal: allowCursorReveal
             )
         }
         inFlightCaptureTask = task
@@ -102,13 +105,19 @@ final class IconCaptureService {
     private func performSingleFlightCapture(
         items: [ScannedMenuBarItem],
         geometry: ScreenMenuBarGeometry,
-        generation: UInt64
+        generation: UInt64,
+        allowCursorReveal: Bool
     ) async -> [String: CapturedMenuBarIcon]? {
         guard !Task.isCancelled, generation == captureGeneration else {
             return nil
         }
 
-        let revealToken = await permissionService.ensureMenuBarRevealedIfNeeded(geometry: geometry, timeoutMs: 350)
+        let revealToken: MenuBarRevealToken
+        if allowCursorReveal {
+            revealToken = await permissionService.ensureMenuBarRevealedIfNeeded(geometry: geometry, timeoutMs: 350)
+        } else {
+            revealToken = MenuBarRevealToken(didMoveCursor: false, savedCursorLocation: nil)
+        }
         defer {
             permissionService.restoreCursor(from: revealToken)
         }

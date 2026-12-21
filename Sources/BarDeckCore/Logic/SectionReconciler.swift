@@ -221,8 +221,8 @@ public enum SectionReconciler {
     }
 
     /// 核心 SSOT 对账：
-    /// 1. 排除 BarDeck 自身的触发图标与分隔符；
-    /// 2. 物理坐标位于 `triggerMinX - 2pt` 右侧（或系统锁定项）强制归入 `.visible`；
+    /// 1. 四重硬过滤排除 BarDeck 自身的触发图标与幕布占位窗，并同步清洗历史脏配置中的 `com.bardeck.*` 条目；
+    /// 2. 物理坐标中心点 `midX >= triggerMinX`（或系统锁定项）强制归入 `.visible`；
     /// 3. 位于左侧的收纳池按持久化配置划入 `.secondary` 或 `.hidden`，新发现项默认追加至 `.secondary` 末尾；
     /// 4. 未运行应用的离线 `.secondary` / `.hidden` 配置原样保留，重新启动后自动归位。
     public static func reconcile(
@@ -230,20 +230,25 @@ public enum SectionReconciler {
         persisted: [MenuBarItemConfig],
         triggerMinX: Double,
         ownWindowIDs: Set<UInt32>,
-        ownBundleID: String = "com.bardeck.app"
+        ownBundleID: String = "com.bardeck.app",
+        ownFramesInCG: [CGRect] = [],
+        ownPID: Int32? = nil
     ) -> ReconciledSections {
         let filtered = scanned.filter { item in
-            if ownWindowIDs.contains(item.windowID) {
-                return false
-            }
-            if let bundleID = item.bundleIdentifier, bundleID == ownBundleID {
-                return false
-            }
-            return true
+            !isOwnBarDeckItem(
+                item,
+                ownWindowIDs: ownWindowIDs,
+                ownBundleID: ownBundleID,
+                ownFramesInCG: ownFramesInCG,
+                ownPID: ownPID
+            )
         }
 
+        // 清洗历史脏配置（如旧版遗留的 system.cc.com.bardeck.app / statusitem.trigger / curtain*）
+        let cleanedPersisted = persisted.filter { !isDirtyBarDeckConfigKey($0.itemKey, ownBundleID: ownBundleID) }
+
         var persistedByKey: [String: MenuBarItemConfig] = [:]
-        for config in persisted {
+        for config in cleanedPersisted {
             persistedByKey[config.itemKey] = config
         }
 
@@ -308,8 +313,8 @@ public enum SectionReconciler {
             )
         }
 
-        // 合并在线与离线的 secondary 项，保留离线项的相对 orderIndex 记忆
-        let offlineSecondary = persisted
+        // 合并在线与离线的 secondary 项，保留离线项的相对 orderIndex 记忆（已清洗历史脏条目）
+        let offlineSecondary = cleanedPersisted
             .filter { $0.section == .secondary && !onlineKeys.contains($0.itemKey) }
             .sorted { $0.orderIndex < $1.orderIndex }
 
@@ -321,7 +326,7 @@ public enum SectionReconciler {
         )
         updatedConfigs.append(contentsOf: mergedSecondary)
 
-        let offlineHidden = persisted
+        let offlineHidden = cleanedPersisted
             .filter { $0.section == .hidden && !onlineKeys.contains($0.itemKey) }
             .sorted { $0.orderIndex < $1.orderIndex }
 
@@ -419,6 +424,58 @@ public enum SectionReconciler {
         let maxIndex = max(0, siblings.count - 1)
         let destination = min(max(0, currentIndex + offset), maxIndex)
         return moveItem(itemKey: itemKey, to: existing.section, at: destination, in: configs)
+    }
+
+    /// 四重硬过滤判断：任一命中即判定为 BarDeck 自身状态栏窗口或幕布占位窗，严禁进入业务分组
+    public static func isOwnBarDeckItem(
+        _ item: ScannedMenuBarItem,
+        ownWindowIDs: Set<UInt32>,
+        ownBundleID: String,
+        ownFramesInCG: [CGRect],
+        ownPID: Int32?
+    ) -> Bool {
+        if ownWindowIDs.contains(item.windowID) {
+            return true
+        }
+        // 1. cgWindowName 或 itemKey 含 com.bardeck. 前缀/片段（大小写不敏感）
+        if let cgName = item.cgWindowName, cgName.lowercased().contains("com.bardeck.") {
+            return true
+        }
+        if isDirtyBarDeckConfigKey(item.itemKey, ownBundleID: ownBundleID) {
+            return true
+        }
+        // 2. bundleIdentifier 等于自身或 ownerPID 等于自身进程
+        if let bundleID = item.bundleIdentifier, bundleID.lowercased() == ownBundleID.lowercased() {
+            return true
+        }
+        if let ownPID, item.ownerPID == ownPID {
+            return true
+        }
+        // 3. 几何位置匹配 BarDeck 自身 trigger / curtain 窗口
+        for ownFrame in ownFramesInCG {
+            if abs(Double(item.bounds.minX - ownFrame.minX)) <= 4.0
+                && abs(Double(item.bounds.width - ownFrame.width)) <= 4.0 {
+                return true
+            }
+        }
+        // 4. 超宽幕布占位窗（>= 1000pt 绝非第三方应用图标）
+        if Double(item.bounds.width) >= 1000.0 {
+            return true
+        }
+        return false
+    }
+
+    /// 识别持久化历史配置中的 BarDeck 自身脏条目（用于升级自动清洗）
+    public static func isDirtyBarDeckConfigKey(_ itemKey: String, ownBundleID: String = "com.bardeck.app") -> Bool {
+        let lower = itemKey.lowercased()
+        if lower.contains("com.bardeck.") {
+            return true
+        }
+        let lowerOwn = ownBundleID.lowercased()
+        if !lowerOwn.isEmpty && lower.contains(lowerOwn) {
+            return true
+        }
+        return false
     }
 
     private static func controlCenterDisplayName(for cgWindowName: String) -> String {

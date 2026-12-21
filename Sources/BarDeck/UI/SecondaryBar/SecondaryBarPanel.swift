@@ -62,8 +62,10 @@ final class SecondaryBarPanel: NSPanel {
         isOpaque = false
         backgroundColor = .clear
         hasShadow = true
-        level = .popUpMenu
+        // 必须先设 isFloatingPanel = true 再设 level = .popUpMenu（101），避免 isFloatingPanel 将 level 重置回 .floating（3）
         isFloatingPanel = true
+        level = .popUpMenu
+        becomesKeyOnlyIfNeeded = true
         hidesOnDeactivate = false
         isMovable = false
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
@@ -87,8 +89,14 @@ final class SecondaryBarPanel: NSPanel {
         onDismissRequested?()
     }
 
-    /// 更新内容视图与面板布局并平滑弹出（遵循 UI 规范 160ms / Reduce Motion 100ms 规则）
-    func present<Content: View>(rootView: Content, layout: SecondaryBarLayoutResult) {
+    /// 更新内容视图与面板布局并平滑弹出（遵循 UI 规范 160ms / Reduce Motion 100ms 规则）。
+    /// - Parameter activateKeyboardFocus: 鼠标点击触发图标呼出传 `false`（仅 `orderFrontRegardless()` 零焦点扰动）；
+    ///   仅通过全局快捷键呼出时传 `true` 才调用 `makeKey()` 与 `makeFirstResponder`。
+    func present<Content: View>(
+        rootView: Content,
+        layout: SecondaryBarLayoutResult,
+        activateKeyboardFocus: Bool
+    ) {
         let wrapped = AnyView(rootView)
         if let hosting = hostingView {
             hosting.rootView = wrapped
@@ -110,8 +118,10 @@ final class SecondaryBarPanel: NSPanel {
             setFrame(startFrame, display: false)
             alphaValue = 0.0
             orderFrontRegardless()
-            makeKey()
-            makeFirstResponder(hostingView)
+            if activateKeyboardFocus {
+                makeKey()
+                makeFirstResponder(hostingView)
+            }
             isShowing = true
 
             NSAnimationContext.runAnimationGroup { context in
@@ -126,6 +136,17 @@ final class SecondaryBarPanel: NSPanel {
             installDismissMonitors()
         } else {
             setFrame(targetFrame, display: true)
+        }
+    }
+
+    /// 当用户主动按方向键进入键盘导航时按需接管面板内焦点
+    func activateKeyboardNavigationIfNeeded() {
+        guard isShowing else { return }
+        if !isKeyWindow {
+            makeKey()
+        }
+        if firstResponder !== hostingView {
+            makeFirstResponder(hostingView)
         }
     }
 
