@@ -478,16 +478,18 @@ final class MenuBarScanner {
         return name.isEmpty ? nil : name
     }
 
-    /// 基于实测中心对齐规则的 AX 唯一匹配（兼容 Rex/Chrome 等带对称内边距 Δx=+7, Δw=-14 的状态栏项）
+    /// 基于实测中心对齐规则的 AX 唯一匹配（兼容 Rex/Chrome 对称内边距与自动隐藏菜单栏 Y 偏移，并防垂直副屏同 X 碰撞）
     private nonisolated static func findUniqueAXMatch(
         for bounds: CGRect,
         in records: [AXExtraItemRecord]
     ) -> AXExtraItemRecord? {
         let candidates = records.filter { record in
             let centerDelta = abs(Double(record.frame.midX - bounds.midX))
+            let minYDelta = abs(Double(record.frame.minY - bounds.minY))
             let axWidth = Double(record.frame.width)
             let cgWidth = Double(bounds.width)
             return centerDelta <= Self.axMatchTolerance
+                && minYDelta <= 60.0
                 && axWidth >= cgWidth - 18.0
                 && axWidth <= cgWidth + 4.0
         }

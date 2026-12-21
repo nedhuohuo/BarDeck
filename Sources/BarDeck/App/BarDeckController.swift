@@ -50,7 +50,9 @@ final class BarDeckController: ObservableObject {
     private var previewCaptureTask: Task<Void, Never>?
     private var secondaryRefreshTask: Task<Void, Never>?
     private var inPlaceCollapseCaptureTask: Task<Void, Never>?
+    private var inPlaceCollapseTaskToken: UInt64 = 0
     private var manualRefreshTask: Task<Void, Never>?
+    private var manualRefreshTaskToken: UInt64 = 0
     private var activeClickForwardTask: Task<Void, Never>?
     private var logoutCheckTask: Task<Void, Never>?
 
@@ -255,9 +257,9 @@ final class BarDeckController: ObservableObject {
         guard !isTerminating else { return }
         syncPermissionsAndRuntimeState()
 
-        // 若「移到顶部常驻」引导浮层正处于打开态，先安全关闭并清理状态
+        // 若「移到顶部常驻」引导浮层正处于打开态，先同步关闭并归位幕布，防止后续 openSecondaryBar 自锁
         if promoteToVisibleItem != nil {
-            cancelPromoteToVisible()
+            cancelPromoteToVisible(captureBeforeCollapse: false)
         }
 
         switch operationalMode {
@@ -284,7 +286,7 @@ final class BarDeckController: ObservableObject {
         }
 
         if promoteToVisibleItem != nil {
-            cancelPromoteToVisible()
+            cancelPromoteToVisible(captureBeforeCollapse: false)
         }
 
         // 无条件取消在途悬浮条扫描/抓图任务，防止与原位展开竞态
@@ -299,35 +301,57 @@ final class BarDeckController: ObservableObject {
 
     private func enterInPlaceExpand(installAutoCollapse: Bool) {
         guard !isTerminating else { return }
+        // 若需自动收起监听，先安装监听确保 inPlaceCollapseMouseMonitor != nil，再取消旧任务以防 defer 误合幕布
+        if installAutoCollapse {
+            installInPlaceAutoCollapseMonitors()
+        }
         inPlaceCollapseCaptureTask?.cancel()
         inPlaceCollapseCaptureTask = nil
         manualRefreshTask?.cancel()
         manualRefreshTask = nil
         isRefreshingSecondaryIcons = false
         setCurtainStateAndSync(.expanded)
-        if installAutoCollapse {
-            installInPlaceAutoCollapseMonitors()
-        }
     }
 
-    /// 收起原位展开：若双权限完整且图标当前正在屏内，先顺手抓一帧在屏图标更新纯内存缓存（上限 350ms）再合上幕布
-    private func collapseInPlaceExpand() {
+    /// 收起原位展开：
+    /// - `captureBeforeCollapse == false`（或退出/非完整权限/未展开态）：同步清监听、取消在途任务并同步落位 `.collapsed`
+    /// - `captureBeforeCollapse == true` 且完整权限展开态：先顺手抓一帧在屏图标更新纯内存缓存（上限 350ms），`defer` 兜底保底绝不卡死在 `.expanded`
+    private func collapseInPlaceExpand(captureBeforeCollapse: Bool = true) {
         removeInPlaceAutoCollapseMonitors()
+        inPlaceCollapseTaskToken &+= 1
+        let myToken = inPlaceCollapseTaskToken
         inPlaceCollapseCaptureTask?.cancel()
         inPlaceCollapseCaptureTask = nil
 
-        guard !isTerminating,
+        guard captureBeforeCollapse,
+              !isTerminating,
               operationalMode == .full,
               statusBarManager.curtainState == .expanded else {
+            manualRefreshTask?.cancel()
+            manualRefreshTask = nil
+            isRefreshingSecondaryIcons = false
             setCurtainStateAndSync(.collapsed)
             return
         }
 
         inPlaceCollapseCaptureTask = Task { @MainActor [weak self] in
             guard let self else { return }
+            var didCollapse = false
             defer {
-                self.inPlaceCollapseCaptureTask = nil
+                if self.inPlaceCollapseTaskToken == myToken {
+                    self.inPlaceCollapseCaptureTask = nil
+                }
+                // 权限降级或中途取消时，若无新的展开/引导意图则保底合上幕布，杜绝永久卡死在 .expanded
+                if !didCollapse,
+                   !self.isTerminating,
+                   self.operationalMode != .blockedOnboarding,
+                   self.promoteToVisibleItem == nil,
+                   self.inPlaceCollapseMouseMonitor == nil,
+                   self.statusBarManager.curtainState == .expanded {
+                    self.setCurtainStateAndSync(.collapsed)
+                }
             }
+
             if let geometry = self.currentActiveGeometry() {
                 await self.performMenuBarScanAsync(capturePreviewIcons: false, skipCurtainSnapCheck: true)
                 guard !self.isTerminating, !Task.isCancelled, self.isInPlaceExpanded else { return }
@@ -344,6 +368,7 @@ final class BarDeckController: ObservableObject {
             }
             guard !self.isTerminating, !Task.isCancelled, self.isInPlaceExpanded else { return }
             self.setCurtainStateAndSync(.collapsed)
+            didCollapse = true
         }
     }
 
@@ -490,8 +515,9 @@ final class BarDeckController: ObservableObject {
             return
         }
 
-        if isInPlaceExpanded {
-            collapseInPlaceExpand()
+        let wasInPlaceExpanded = isInPlaceExpanded
+        if wasInPlaceExpanded {
+            removeInPlaceAutoCollapseMonitors()
         }
 
         secondaryRefreshTask?.cancel()
@@ -500,7 +526,42 @@ final class BarDeckController: ObservableObject {
 
         secondaryRefreshTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            await self.performMenuBarScanAsync(capturePreviewIcons: false)
+            var didCollapseFromInPlace = false
+            defer {
+                // 若从原位展开切换呼出悬浮条期间被取消/降级，且无新的展开或引导意图，保底合上幕布不卡死
+                if wasInPlaceExpanded,
+                   !didCollapseFromInPlace,
+                   !self.isTerminating,
+                   self.operationalMode != .blockedOnboarding,
+                   self.promoteToVisibleItem == nil,
+                   self.inPlaceCollapseMouseMonitor == nil,
+                   self.statusBarManager.curtainState == .expanded {
+                    self.setCurtainStateAndSync(.collapsed)
+                }
+            }
+
+            if wasInPlaceExpanded {
+                // 图标此刻仍在屏内：先顺带扫描并抓一帧更新缓存，再同步收起幕布使 isInPlaceExpanded 立即归零，杜绝自锁
+                await self.performMenuBarScanAsync(capturePreviewIcons: false, skipCurtainSnapCheck: true)
+                guard !self.isTerminating, !Task.isCancelled else { return }
+                if self.operationalMode == .full, let geometry = self.currentActiveGeometry() {
+                    let targets = self.secondaryItems + self.hiddenItems
+                    if let captured = await self.iconCaptureService.captureSecondaryItems(
+                        targets,
+                        geometry: geometry,
+                        allowCursorReveal: false,
+                        batchTimeoutMs: 350
+                    ) {
+                        guard !self.isTerminating, !Task.isCancelled else { return }
+                        self.mergeCapturedIconsIntoMemory(captured)
+                    }
+                }
+                guard !self.isTerminating, !Task.isCancelled else { return }
+                self.collapseInPlaceExpand(captureBeforeCollapse: false)
+                didCollapseFromInPlace = true
+            } else {
+                await self.performMenuBarScanAsync(capturePreviewIcons: false)
+            }
 
             // 异步扫描返回后统一复检全部互斥条件，杜绝与原位展开、引导 Sheet、权限撤销或退出态冲突
             guard !self.isTerminating,
@@ -539,8 +600,9 @@ final class BarDeckController: ObservableObject {
                 activateKeyboardFocus: activateKeyboardFocus
             )
 
-            // 仅当当前存在仍在屏内（bounds.minX >= 0）的二级栏项时顺带抓一帧更新缓存，不对离屏项发起无效抓图
-            let onScreenSecondary = self.secondaryItems.filter { Double($0.bounds.minX) >= 0.0 }
+            // 统一复用 IconCaptureService.leftmostDisplayMinX() 口径：仅顺带抓仍在屏内的二级栏项
+            let leftmostMinX = IconCaptureService.leftmostDisplayMinX()
+            let onScreenSecondary = self.secondaryItems.filter { Double($0.bounds.maxX) > leftmostMinX }
             if !onScreenSecondary.isEmpty {
                 let captured = await self.iconCaptureService.captureSecondaryItems(
                     onScreenSecondary,
@@ -556,7 +618,7 @@ final class BarDeckController: ObservableObject {
         }
     }
 
-    /// 手动点击二级悬浮条「刷新」按钮：短暂展开顶部幕布 160ms → 并发抓图合并入内存缓存 → 自动恢复收起并刷新悬浮条
+    /// 手动点击二级悬浮条「刷新」按钮：短暂展开顶部幕布 160ms → 并发抓图合并入内存缓存 → `defer` 保底恢复收起并刷新悬浮条
     func refreshSecondaryBarIconsInPlace() {
         guard !isTerminating,
               operationalMode == .full,
@@ -569,18 +631,35 @@ final class BarDeckController: ObservableObject {
             updateSecondaryBarLayoutAndView()
         }
 
+        manualRefreshTaskToken &+= 1
+        let myToken = manualRefreshTaskToken
         manualRefreshTask?.cancel()
         manualRefreshTask = Task { @MainActor [weak self] in
             guard let self else { return }
+            var didExpandCurtainForRefresh = false
+            var didRestoreCurtain = false
             defer {
+                if self.manualRefreshTaskToken == myToken {
+                    self.manualRefreshTask = nil
+                }
                 self.isRefreshingSecondaryIcons = false
-                self.manualRefreshTask = nil
-                if !self.isTerminating && self.isSecondaryBarOpen {
+                // 任何中断/取消/降级退出路径统一保底恢复幕布，杜绝永久卡死在 .expanded
+                if didExpandCurtainForRefresh,
+                   !didRestoreCurtain,
+                   !self.isTerminating,
+                   self.operationalMode != .blockedOnboarding,
+                   self.promoteToVisibleItem == nil,
+                   self.inPlaceCollapseMouseMonitor == nil,
+                   self.statusBarManager.curtainState == .expanded {
+                    self.setCurtainStateAndSync(.collapsed)
+                }
+                if self.isSecondaryBarOpen && !self.isTerminating {
                     self.updateSecondaryBarLayoutAndView()
                 }
             }
 
             self.statusBarManager.setCurtainState(.expanded)
+            didExpandCurtainForRefresh = true
             do {
                 try await Task.sleep(nanoseconds: 160_000_000)
             } catch {
@@ -621,6 +700,7 @@ final class BarDeckController: ObservableObject {
                self.inPlaceCollapseMouseMonitor == nil,
                self.promoteToVisibleItem == nil {
                 self.setCurtainStateAndSync(.collapsed)
+                didRestoreCurtain = true
             }
         }
     }
@@ -851,9 +931,15 @@ final class BarDeckController: ObservableObject {
         guard !isTerminating, operationalMode != .blockedOnboarding, !item.isSystemLocked else {
             return
         }
+        // 先设置 promoteToVisibleItem 再取消在途收起/刷新任务，确保被取消任务的 defer 不会误合幕布
+        promoteToVisibleItem = item
+        inPlaceCollapseCaptureTask?.cancel()
+        inPlaceCollapseCaptureTask = nil
+        manualRefreshTask?.cancel()
+        manualRefreshTask = nil
+        isRefreshingSecondaryIcons = false
         closeSecondaryBar(animated: false)
         removeInPlaceAutoCollapseMonitors()
-        promoteToVisibleItem = item
         setCurtainStateAndSync(.expanded)
     }
 
@@ -863,10 +949,10 @@ final class BarDeckController: ObservableObject {
         refreshMenuBarScan(capturePreviewIcons: settingsWindowController?.window?.isVisible == true)
     }
 
-    func cancelPromoteToVisible() {
+    func cancelPromoteToVisible(captureBeforeCollapse: Bool = true) {
         promoteToVisibleItem = nil
         if statusBarManager.curtainState == .expanded {
-            collapseInPlaceExpand()
+            collapseInPlaceExpand(captureBeforeCollapse: captureBeforeCollapse)
         }
     }
 

@@ -53,6 +53,11 @@ final class IconCaptureService {
         cache.removeAll()
     }
 
+    /// 返回当前所有物理屏幕中最左侧边界 `minX`（用于统一判定状态栏项是否在屏内）
+    static func leftmostDisplayMinX() -> Double {
+        NSScreen.screens.map { Double($0.frame.minX) }.min() ?? 0.0
+    }
+
     /// 单飞并发单帧抓取指定状态栏图标集合中的在屏项；被取消时返回 `nil` 且绝不回写缓存。
     /// - 严格跳过已推至所有物理屏幕之外的离屏窗口，彻底消除无意义的 `-3811` 报错刷屏。
     /// - `allowCursorReveal`: 仅在屏预抓或手动刷新时为 `true`。
@@ -77,8 +82,8 @@ final class IconCaptureService {
             return [:]
         }
 
-        let leftmostDisplayMinX = NSScreen.screens.map { Double($0.frame.minX) }.min() ?? 0.0
-        let onScreenItems = items.filter { Double($0.bounds.maxX) > leftmostDisplayMinX }
+        let leftmostMinX = Self.leftmostDisplayMinX()
+        let onScreenItems = items.filter { Double($0.bounds.maxX) > leftmostMinX }
         guard !onScreenItems.isEmpty else {
             return [:]
         }
