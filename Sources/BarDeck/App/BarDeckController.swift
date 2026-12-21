@@ -1243,7 +1243,14 @@ final class BarDeckController: ObservableObject {
             isRefreshingIcons: isRefreshingSecondaryIcons,
             navigationState: secondaryBarNavigationState,
             onItemClick: { [weak self] item, kind in
+                self?.secondaryBarPanel.hideHoverTooltip()
                 self?.handleSecondaryItemClick(item: item, kind: kind)
+            },
+            onHoverEntered: { [weak self] payload in
+                self?.secondaryBarPanel.updateHoverTooltip(payload)
+            },
+            onHoverExited: { [weak self] itemKey in
+                self?.secondaryBarPanel.clearHoverTooltip(forItemKey: itemKey)
             },
             onInPlaceExpand: { [weak self] in
                 self?.closeSecondaryBar(animated: false)

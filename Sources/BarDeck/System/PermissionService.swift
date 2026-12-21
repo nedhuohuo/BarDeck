@@ -230,22 +230,76 @@ final class PermissionService {
         return candidateYs[candidateYs.count / 2]
     }
 
-    /// 自动隐藏菜单栏模式下，先将光标移至目标屏 Quartz 真实顶边右上安全角唤出菜单栏（支持多屏与取消立即退出）
-    func ensureMenuBarRevealedIfNeeded(geometry: ScreenMenuBarGeometry, timeoutMs: Int = 350) async -> MenuBarRevealToken {
+    /// 精确判断目标屏菜单栏此刻是否真正展开可见：
+    /// 必须存在至少 1 个目标屏 Layer 25 窗口同时满足 `minY >= cgTopY - 2.0` 且 `kCGWindowIsOnscreen == true`，
+    /// 且目标屏为主屏时进一步要求 `NSMenu.menuBarVisible() == true`（避免自动隐藏态下 y=0 但未 onscreen 的假可见）。
+    func isMenuBarCurrentlyVisible(on geometry: ScreenMenuBarGeometry) -> Bool {
+        let primaryScreen = NSScreen.screens.first
+        let isPrimary = primaryScreen.map { $0.frame == geometry.screenFrame } ?? false
+        if isPrimary && !NSMenu.menuBarVisible() {
+            return false
+        }
+
+        let primaryMaxY = Double(primaryScreen?.frame.maxY ?? geometry.screenFrame.maxY)
+        let cgTopY = primaryMaxY - Double(geometry.screenFrame.maxY)
+        return Self.hasVisibleOnscreenMenuBarWindow(
+            cgTopY: cgTopY,
+            screenMinX: Double(geometry.screenFrame.minX),
+            screenMaxX: Double(geometry.screenFrame.maxX)
+        )
+    }
+
+    private nonisolated static func hasVisibleOnscreenMenuBarWindow(
+        cgTopY: Double,
+        screenMinX: Double,
+        screenMaxX: Double
+    ) -> Bool {
+        guard let infoList = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] else {
+            return false
+        }
+
+        let minBandY = cgTopY - 60.0
+        let maxBandY = cgTopY + 10.0
+        for entry in infoList {
+            guard let layer = entry[kCGWindowLayer as String] as? Int, layer == 25 else {
+                continue
+            }
+            guard let boundsDict = entry[kCGWindowBounds as String] as? NSDictionary,
+                  let bounds = CGRect(dictionaryRepresentation: boundsDict) else {
+                continue
+            }
+            let h = Double(bounds.height)
+            let w = Double(bounds.width)
+            let y = Double(bounds.minY)
+            let midX = Double(bounds.midX)
+            guard h >= 18.0 && h <= 45.0 && w > 0.0,
+                  midX >= screenMinX && midX <= screenMaxX,
+                  y >= minBandY && y <= maxBandY else {
+                continue
+            }
+            let isOnscreen = (entry[kCGWindowIsOnscreen as String] as? Bool == true)
+                || ((entry[kCGWindowIsOnscreen as String] as? Int) == 1)
+            if isOnscreen && y >= cgTopY - 2.0 {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// 自动隐藏菜单栏模式下，先将光标移至目标屏 Quartz 真实顶边右上安全角唤出菜单栏，
+    /// 轮询直至 `isMenuBarCurrentlyVisible == true` 后再等待 `60ms` 让 WindowServer 完成帧合成（支持取消立即退出）
+    func ensureMenuBarRevealedIfNeeded(geometry: ScreenMenuBarGeometry, timeoutMs: Int = 500) async -> MenuBarRevealToken {
         guard !Task.isCancelled else {
+            return MenuBarRevealToken(didMoveCursor: false, savedCursorLocation: nil)
+        }
+
+        guard isMenuBarAutoHidden() && !isMenuBarCurrentlyVisible(on: geometry) else {
             return MenuBarRevealToken(didMoveCursor: false, savedCursorLocation: nil)
         }
 
         // 将目标屏顶边换算为 Quartz 全局坐标系顶边，兼容全部上下/左右多显示器
         let primaryMaxY = Double(NSScreen.screens.first?.frame.maxY ?? geometry.screenFrame.maxY)
         let cgTopY = primaryMaxY - Double(geometry.screenFrame.maxY)
-
-        let initialMinY = sampleTopMenuBarMinY(for: geometry)
-        let isCurrentlyHidden = initialMinY.map { $0 < cgTopY - 2.0 } ?? false
-        guard isMenuBarAutoHidden() && isCurrentlyHidden else {
-            return MenuBarRevealToken(didMoveCursor: false, savedCursorLocation: nil)
-        }
-
         let revealPoint = CGPoint(x: Double(geometry.screenFrame.maxX) - 24.0, y: cgTopY + 1.0)
 
         let savedLocation = CGEvent(source: nil)?.location
@@ -259,12 +313,16 @@ final class PermissionService {
             moveEvent.post(tap: .cghidEventTap)
         }
 
-        let deadline = Date().addingTimeInterval(Double(timeoutMs) / 1000.0)
+        let effectiveTimeoutMs = max(timeoutMs, 500)
+        let deadline = Date().addingTimeInterval(Double(effectiveTimeoutMs) / 1000.0)
+        var didBecomeVisible = false
+
         while Date() < deadline {
             if Task.isCancelled {
                 break
             }
-            if let currentY = sampleTopMenuBarMinY(for: geometry), currentY >= cgTopY - 2.0 {
+            if isMenuBarCurrentlyVisible(on: geometry) {
+                didBecomeVisible = true
                 break
             }
             do {
@@ -272,6 +330,15 @@ final class PermissionService {
             } catch {
                 // Task 被取消时立即跳出，避免在 @MainActor 上空转死循环
                 break
+            }
+        }
+
+        // 命中可见后再额外等待 60ms，确保 WindowServer 完成展开动画与帧合成再抓图
+        if didBecomeVisible && !Task.isCancelled {
+            do {
+                try await Task.sleep(nanoseconds: 60_000_000)
+            } catch {
+                // 忽略取消，立即返回交由调用方复原光标
             }
         }
 

@@ -12,16 +12,14 @@ struct SecondaryBarDisplayItem: Identifiable {
     let slotWidth: Double
 }
 
-/// 捕获左键 / Option+左键 / 右键的轻量 AppKit 覆盖层（确保右键不触发 SwiftUI 占位菜单，直接转发给原应用）
+/// 捕获左键 / Option+左键 / 右键的轻量 AppKit 覆盖层（确保右键不触发 SwiftUI 占位菜单，并回传屏幕槽位坐标驱动即时名称提示条）
 private struct SecondarySlotMouseCatcher: NSViewRepresentable {
-    let tooltip: String
-    let onHoverChanged: (Bool) -> Void
+    let onHoverChanged: (Bool, CGRect?) -> Void
     let onPressChanged: (Bool) -> Void
     let onTrigger: (SecondaryClickKind) -> Void
 
     func makeNSView(context: Context) -> SlotMouseCatcherView {
         let view = SlotMouseCatcherView()
-        view.toolTip = tooltip
         view.onHoverChanged = onHoverChanged
         view.onPressChanged = onPressChanged
         view.onTrigger = onTrigger
@@ -29,7 +27,6 @@ private struct SecondarySlotMouseCatcher: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: SlotMouseCatcherView, context: Context) {
-        nsView.toolTip = tooltip
         nsView.onHoverChanged = onHoverChanged
         nsView.onPressChanged = onPressChanged
         nsView.onTrigger = onTrigger
@@ -37,7 +34,7 @@ private struct SecondarySlotMouseCatcher: NSViewRepresentable {
 }
 
 private final class SlotMouseCatcherView: NSView {
-    var onHoverChanged: ((Bool) -> Void)?
+    var onHoverChanged: ((Bool, CGRect?) -> Void)?
     var onPressChanged: ((Bool) -> Void)?
     var onTrigger: ((SecondaryClickKind) -> Void)?
 
@@ -64,15 +61,18 @@ private final class SlotMouseCatcherView: NSView {
     }
 
     override func mouseEntered(with event: NSEvent) {
-        onHoverChanged?(true)
+        let rectInWindow = convert(bounds, to: nil)
+        let screenRect = window?.convertToScreen(rectInWindow)
+        onHoverChanged?(true, screenRect)
     }
 
     override func mouseExited(with event: NSEvent) {
-        onHoverChanged?(false)
+        onHoverChanged?(false, nil)
         onPressChanged?(false)
     }
 
     override func mouseDown(with event: NSEvent) {
+        onHoverChanged?(false, nil)
         onPressChanged?(true)
     }
 
@@ -91,6 +91,7 @@ private final class SlotMouseCatcherView: NSView {
     }
 
     override func rightMouseDown(with event: NSEvent) {
+        onHoverChanged?(false, nil)
         onPressChanged?(true)
     }
 
@@ -155,6 +156,8 @@ struct SecondaryBarView: View {
     let isRefreshingIcons: Bool
     @ObservedObject var navigationState: SecondaryBarNavigationState
     let onItemClick: (ScannedMenuBarItem, SecondaryClickKind) -> Void
+    let onHoverEntered: (SecondaryHoverTooltipPayload) -> Void
+    let onHoverExited: (String) -> Void
     let onInPlaceExpand: () -> Void
     let onRefreshIcons: () -> Void
     let onOpenSettings: () -> Void
@@ -277,7 +280,10 @@ struct SecondaryBarView: View {
                                 backingScaleFactor: backingScaleFactor,
                                 isKeyboardFocused: navigationState.isKeyboardFocusVisible
                                     && navigationState.focusedIndex == slot.itemIndex,
+                                onHoverEntered: onHoverEntered,
+                                onHoverExited: onHoverExited,
                                 onTrigger: { kind in
+                                    onHoverExited(entry.item.itemKey)
                                     navigationState.reset()
                                     onItemClick(entry.item, kind)
                                 }
@@ -371,6 +377,8 @@ private struct SecondaryIconSlotView: View {
     let slotHeight: CGFloat
     let backingScaleFactor: Double
     let isKeyboardFocused: Bool
+    let onHoverEntered: (SecondaryHoverTooltipPayload) -> Void
+    let onHoverExited: (String) -> Void
     let onTrigger: (SecondaryClickKind) -> Void
 
     @State private var isHovered = false
@@ -386,23 +394,14 @@ private struct SecondaryIconSlotView: View {
         !hasValidCapture && entry.fallbackAppIcon == nil
     }
 
-    private var baseTooltipLabel: String {
+    /// 悬停即时名称提示条文案：存在实时未读标题时以 `应用名 · 未读内容` 呈现（如 `钉钉 · 22`、`微信 · 44`）
+    private var hoverLabelText: String {
         if let rawTitle = entry.item.axTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
            !rawTitle.isEmpty,
            rawTitle != entry.item.appName {
-            return "\(entry.item.appName)（\(rawTitle)）"
+            return "\(entry.item.appName) · \(rawTitle)"
         }
         return entry.item.appName
-    }
-
-    private var tooltipText: String {
-        if hasValidCapture {
-            return baseTooltipLabel
-        }
-        if entry.fallbackAppIcon != nil {
-            return "\(baseTooltipLabel)（应用图标预览，点右侧刷新同步状态栏画面）"
-        }
-        return "\(baseTooltipLabel)（实时预览暂不可用，仍可点击）"
     }
 
     var body: some View {
@@ -431,14 +430,26 @@ private struct SecondaryIconSlotView: View {
         .animation(ThemeTokens.reduceMotion ? nil : .easeOut(duration: 0.09), value: isPressed)
         .overlay(
             SecondarySlotMouseCatcher(
-                tooltip: tooltipText,
-                onHoverChanged: { isHovered = $0 },
+                onHoverChanged: { hovered, screenRect in
+                    isHovered = hovered
+                    if hovered, let screenRect {
+                        onHoverEntered(
+                            SecondaryHoverTooltipPayload(
+                                itemKey: entry.item.itemKey,
+                                text: hoverLabelText,
+                                slotScreenRect: screenRect
+                            )
+                        )
+                    } else {
+                        onHoverExited(entry.item.itemKey)
+                    }
+                },
                 onPressChanged: { isPressed = $0 },
                 onTrigger: onTrigger
             )
         )
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(baseTooltipLabel)
+        .accessibilityLabel(hoverLabelText)
         .accessibilityHint(
             hasValidCapture
                 ? "按 Return 触发应用菜单"

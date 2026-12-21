@@ -54,6 +54,7 @@ private struct RawLayer25Window {
     let ownerName: String
     let cgWindowName: String?
     let bounds: CGRect
+    let isOnscreen: Bool
 }
 
 /// 单块物理屏描述快照（主线程采集供跨屏候选检索）
@@ -119,30 +120,25 @@ final class MenuBarScanner {
                 continue
             }
 
-            var resolvedIcon: NSImage?
-            var resolvedLocalizedName: String?
+            let running = runningApps.first(where: { $0.bundleIdentifier == bundleID })
+            let resolvedIcon = resolveAppIcon(forBundleID: bundleID, runningApp: running)
+            var resolvedLocalizedName: String? = SectionReconciler.friendlyDisplayName(forBundleID: bundleID)
 
-            if let running = runningApps.first(where: { $0.bundleIdentifier == bundleID }) {
-                resolvedIcon = running.icon
-                if let name = running.localizedName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
-                    resolvedLocalizedName = name
-                }
+            if resolvedLocalizedName == nil,
+               let name = running?.localizedName?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !name.isEmpty {
+                resolvedLocalizedName = name
             }
 
-            if resolvedIcon == nil || resolvedLocalizedName == nil,
-               let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
-                if resolvedIcon == nil {
-                    resolvedIcon = NSWorkspace.shared.icon(forFile: appURL.path)
-                }
-                if resolvedLocalizedName == nil {
-                    let rawDisplay = FileManager.default.displayName(atPath: appURL.path)
-                    let stripped = rawDisplay.hasSuffix(".app")
-                        ? String(rawDisplay.dropLast(4))
-                        : rawDisplay
-                    let trimmed = stripped.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !trimmed.isEmpty {
-                        resolvedLocalizedName = trimmed
-                    }
+            if resolvedLocalizedName == nil,
+               let appURL = running?.bundleURL ?? NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+                let rawDisplay = FileManager.default.displayName(atPath: appURL.path)
+                let stripped = rawDisplay.hasSuffix(".app")
+                    ? String(rawDisplay.dropLast(4))
+                    : rawDisplay
+                let trimmed = stripped.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    resolvedLocalizedName = trimmed
                 }
             }
 
@@ -150,7 +146,8 @@ final class MenuBarScanner {
                 iconsByKey[item.itemKey] = icon
             }
 
-            if item.appName == bundleID, let localizedName = resolvedLocalizedName {
+            if let localizedName = resolvedLocalizedName,
+               (item.appName == bundleID || SectionReconciler.friendlyDisplayName(forBundleID: bundleID) != nil) {
                 enrichedItems.append(
                     ScannedMenuBarItem(
                         itemKey: item.itemKey,
@@ -177,6 +174,67 @@ final class MenuBarScanner {
             appIconsByKey: iconsByKey,
             primaryTriggerMinX: payload.primaryTriggerMinX
         )
+    }
+
+    /// 解析应用兜底图标：
+    /// 若目标为未声明自身图标的嵌套 Helper（例如 `Orca.app/Contents/Resources/Orca Menu Bar.app`），
+    /// 即使 `runningApp.icon` 非空也会返回默认白纸图标，因此优先向上定位外层宿主 `.app` 图标返回。
+    private func resolveAppIcon(forBundleID bundleID: String, runningApp: NSRunningApplication?) -> NSImage? {
+        let appURL = runningApp?.bundleURL ?? NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)
+        if let appURL {
+            if !bundleDeclaresOwnIcon(at: appURL),
+               let hostAppURL = enclosingHostAppURL(forNestedAppURL: appURL) {
+                return NSWorkspace.shared.icon(forFile: hostAppURL.path)
+            }
+            if let runningIcon = runningApp?.icon {
+                return runningIcon
+            }
+            return NSWorkspace.shared.icon(forFile: appURL.path)
+        }
+        return runningApp?.icon
+    }
+
+    /// 判断 `.app` Bundle 是否在 Info.plist 声明了 `CFBundleIconFile`/`CFBundleIconName` 或在 `Resources/` 下存在 `.icns`
+    private func bundleDeclaresOwnIcon(at appURL: URL) -> Bool {
+        if let info = Bundle(url: appURL)?.infoDictionary {
+            if let iconFile = info["CFBundleIconFile"] as? String,
+               !iconFile.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return true
+            }
+            if let iconName = info["CFBundleIconName"] as? String,
+               !iconName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return true
+            }
+        }
+        let resourcesURL = appURL.appendingPathComponent("Contents/Resources", isDirectory: true)
+        if let contents = try? FileManager.default.contentsOfDirectory(
+            at: resourcesURL,
+            includingPropertiesForKeys: nil
+        ) {
+            if contents.contains(where: { $0.pathExtension.lowercased() == "icns" }) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// 若 `appURL` 嵌套于外层 `*.app/Contents/...` 目录内，向上返回最近的宿主 `.app` URL
+    private func enclosingHostAppURL(forNestedAppURL appURL: URL) -> URL? {
+        var current = appURL.deletingLastPathComponent()
+        var sawContentsDir = false
+        while current.path != "/" && !current.path.isEmpty {
+            if current.lastPathComponent == "Contents" {
+                sawContentsDir = true
+            } else if sawContentsDir && current.pathExtension.lowercased() == "app" {
+                return current
+            }
+            let parent = current.deletingLastPathComponent()
+            if parent.path == current.path {
+                break
+            }
+            current = parent
+        }
+        return nil
     }
 
     /// 多屏同位镜像抓图候选集构造：
@@ -270,22 +328,25 @@ final class MenuBarScanner {
                 let ownerPID = Int32((entry[kCGWindowOwnerPID as String] as? Int) ?? 0)
                 let ownerName = (entry[kCGWindowOwnerName as String] as? String) ?? ""
                 let cgName = entry[kCGWindowName as String] as? String
+                let isOnscreen = Self.parseWindowIsOnscreen(entry)
                 screenRawWindows.append(
                     RawLayer25Window(
                         windowID: wid,
                         ownerPID: ownerPID,
                         ownerName: ownerName,
                         cgWindowName: cgName,
-                        bounds: bounds
+                        bounds: bounds,
+                        isOnscreen: isOnscreen
                     )
                 )
             }
 
-            // 非激活屏若菜单栏当前明确处于自动隐藏态（中位 minY < cgTopY - 2.0），直接跳过，避免必白窗口消耗抓图超时
-            if !desc.isActiveScreen && !screenRawWindows.isEmpty {
-                let sortedYs = screenRawWindows.map { Double($0.bounds.minY) }.sorted()
-                let medianY = sortedYs[sortedYs.count / 2]
-                if medianY < desc.cgTopY - 2.0 {
+            // 非激活屏必须至少存在 1 个同时满足 isOnscreen == true 且 minY >= cgTopY - 2.0 的 Layer 25 窗口，否则视为隐藏跳过
+            if !desc.isActiveScreen {
+                let hasVisibleOnscreenWindow = screenRawWindows.contains {
+                    $0.isOnscreen && Double($0.bounds.minY) >= desc.cgTopY - 2.0
+                }
+                if !hasVisibleOnscreenWindow {
                     continue
                 }
             }
@@ -556,13 +617,15 @@ final class MenuBarScanner {
             let ownerPID = Int32((entry[kCGWindowOwnerPID as String] as? Int) ?? 0)
             let ownerName = (entry[kCGWindowOwnerName as String] as? String) ?? ""
             let cgWindowName = entry[kCGWindowName as String] as? String
+            let isOnscreen = Self.parseWindowIsOnscreen(entry)
             primaryBandWindows.append(
                 RawLayer25Window(
                     windowID: wid,
                     ownerPID: ownerPID,
                     ownerName: ownerName,
                     cgWindowName: cgWindowName,
-                    bounds: bounds
+                    bounds: bounds,
+                    isOnscreen: isOnscreen
                 )
             )
         }
@@ -680,6 +743,16 @@ final class MenuBarScanner {
             axElementsByKey: axByKey,
             primaryTriggerMinX: primaryTriggerMinX
         )
+    }
+
+    private nonisolated static func parseWindowIsOnscreen(_ entry: [String: Any]) -> Bool {
+        if let boolVal = entry[kCGWindowIsOnscreen as String] as? Bool {
+            return boolVal
+        }
+        if let intVal = entry[kCGWindowIsOnscreen as String] as? Int {
+            return intVal == 1
+        }
+        return false
     }
 
     /// 判断 AppKit 坐标系下的 `triggerFrame` 是否真实属于目标屏顶部菜单栏带（兼容自动隐藏收起态 `midY ≈ maxY + 16.5`，排除下方副屏）

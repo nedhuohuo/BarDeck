@@ -153,6 +153,16 @@ public enum SectionReconciler {
         "SystemStatus": "系统状态"
     ]
 
+    /// 常见系统后台代理状态栏项的友好中文名称映射
+    public static let friendlyBundleDisplayNames: [String: String] = [
+        "com.apple.TextInputMenuAgent": "输入法",
+        "com.apple.Passwords.MenuBarExtra": "密码"
+    ]
+
+    public static func friendlyDisplayName(forBundleID bundleID: String) -> String? {
+        friendlyBundleDisplayNames[bundleID]
+    }
+
     /// 判断是否为受 macOS 保护、不可移入二级悬浮栏或彻底隐藏的系统固定项（AC-06）
     public static func isSystemLockedItem(
         cgWindowName: String?,
@@ -250,7 +260,9 @@ public enum SectionReconciler {
                     itemKey = "\(bundleID)::slot::\(ordinal)"
                 }
                 let preferredName = raw.appDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                if !preferredName.isEmpty {
+                if let friendlyName = friendlyDisplayName(forBundleID: bundleID) {
+                    displayName = friendlyName
+                } else if !preferredName.isEmpty {
                     displayName = preferredName
                 } else if !raw.ownerName.isEmpty && !controlCenterOwnerNames.contains(raw.ownerName) {
                     displayName = raw.ownerName

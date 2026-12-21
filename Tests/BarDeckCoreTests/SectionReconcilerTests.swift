@@ -861,4 +861,42 @@ final class SectionReconcilerTests: XCTestCase {
         XCTAssertTrue(diskKeys.contains("com.tencent.xinWeChat::slot::0"))
         XCTAssertTrue(diskKeys.contains("com.offline.keepme::slot::0"))
     }
+
+    func testFriendlyChineseNamesForSystemAgentBundles() {
+        let normalized = SectionReconciler.normalize(rawItems: [
+            RawScannedMenuBarItem(
+                windowID: 950,
+                ownerPID: 100,
+                ownerName: "Control Center",
+                bundleIdentifier: nil,
+                cgWindowName: "com.apple.TextInputMenuAgent",
+                axTitle: nil,
+                axIdentifier: nil,
+                appDisplayName: nil,
+                bounds: CGRect(x: 410, y: 0, width: 28, height: 24)
+            ),
+            RawScannedMenuBarItem(
+                windowID: 951,
+                ownerPID: 100,
+                ownerName: "Control Center",
+                bundleIdentifier: "com.apple.Passwords.MenuBarExtra",
+                cgWindowName: "Item-0",
+                axTitle: nil,
+                axIdentifier: nil,
+                appDisplayName: "Passwords",
+                bounds: CGRect(x: 450, y: 0, width: 28, height: 24)
+            )
+        ])
+
+        XCTAssertEqual(normalized.count, 2)
+        XCTAssertEqual(normalized[0].bundleIdentifier, "com.apple.TextInputMenuAgent")
+        XCTAssertEqual(normalized[0].appName, "输入法")
+        XCTAssertEqual(normalized[0].itemKey, "com.apple.TextInputMenuAgent::slot::0")
+        XCTAssertFalse(normalized[0].isSystemLocked)
+
+        XCTAssertEqual(normalized[1].bundleIdentifier, "com.apple.Passwords.MenuBarExtra")
+        XCTAssertEqual(normalized[1].appName, "密码")
+        XCTAssertEqual(normalized[1].itemKey, "com.apple.Passwords.MenuBarExtra::slot::0")
+        XCTAssertFalse(normalized[1].isSystemLocked)
+    }
 }

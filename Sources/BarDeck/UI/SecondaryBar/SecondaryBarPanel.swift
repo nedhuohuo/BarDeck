@@ -32,6 +32,171 @@ private final class OpaqueFallbackContainerView: NSView {
     }
 }
 
+/// 二级悬浮条悬停名称提示条载荷（含 `itemKey` 防止槽位 A 的晚到 mouseExited 误清槽位 B）
+struct SecondaryHoverTooltipPayload: Equatable {
+    let itemKey: String
+    let text: String
+    let slotScreenRect: CGRect
+}
+
+/// 悬停名称提示条内容视图（高对比紧凑圆角胶囊，自动跟随系统浅色/深色与降低透明度）
+private struct HoverLabelPillView: View {
+    let text: String
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: 11.5, weight: .medium))
+            .foregroundStyle(ThemeTokens.textPrimary)
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .frame(maxWidth: 260)
+            .background(
+                RoundedRectangle(cornerRadius: 7)
+                    .fill(
+                        ThemeTokens.reduceTransparency
+                            ? Color(nsColor: .windowBackgroundColor)
+                            : Color(nsColor: .controlBackgroundColor).opacity(0.96)
+                    )
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 7)
+                    .strokeBorder(ThemeTokens.borderSeparator, lineWidth: ThemeTokens.borderLineWidth)
+            )
+    }
+}
+
+/// 极简无焦点悬停名称提示浮层（不抢焦点、不拦截鼠标、层级 popUpMenu + 1、首入 70ms / 滑移 0ms 跟随）
+@MainActor
+private final class HoverLabelPanel: NSPanel {
+    private static let initialDelayNanoseconds: UInt64 = 70_000_000
+    private static let verticalGap: CGFloat = 6.0
+    private static let screenEdgeMargin: CGFloat = 8.0
+
+    private var hostingView: NSHostingView<HoverLabelPillView>?
+    private var showDelayTask: Task<Void, Never>?
+    private var isTooltipShown = false
+    private(set) var activeItemKey: String?
+
+    init() {
+        super.init(
+            contentRect: NSRect(x: 0, y: 0, width: 120, height: 24),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+
+        ignoresMouseEvents = true
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = true
+        // 先设 isFloatingPanel 再设 popUpMenu + 1，防止层级被重置为 .floating
+        isFloatingPanel = true
+        level = NSWindow.Level(rawValue: NSWindow.Level.popUpMenu.rawValue + 1)
+        hidesOnDeactivate = false
+        isMovable = false
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        animationBehavior = .none
+    }
+
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+
+    func show(payload: SecondaryHoverTooltipPayload, relativeTo parentFrame: CGRect) {
+        activeItemKey = payload.itemKey
+        showDelayTask?.cancel()
+        showDelayTask = nil
+
+        if isTooltipShown {
+            // 已显示提示条时滑到相邻图标：0ms 立即切换文字并跟随移动到新图标正下方
+            applyContentAndPosition(payload: payload, parentFrame: parentFrame)
+            alphaValue = 1.0
+            orderFrontRegardless()
+            return
+        }
+
+        // 从无悬停进入首个图标：延迟 70ms 淡入，防快速划过闪烁
+        let targetKey = payload.itemKey
+        showDelayTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: Self.initialDelayNanoseconds)
+            } catch {
+                return
+            }
+            guard let self, !Task.isCancelled, self.activeItemKey == targetKey else { return }
+            self.presentAfterInitialDelay(payload: payload, parentFrame: parentFrame)
+        }
+    }
+
+    private func presentAfterInitialDelay(payload: SecondaryHoverTooltipPayload, parentFrame: CGRect) {
+        applyContentAndPosition(payload: payload, parentFrame: parentFrame)
+        let reduceMotion = ThemeTokens.reduceMotion
+        alphaValue = reduceMotion ? 1.0 : 0.0
+        orderFrontRegardless()
+        isTooltipShown = true
+        if !reduceMotion {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.08
+                animator().alphaValue = 1.0
+            }
+        }
+    }
+
+    func hideIfMatching(itemKey: String) {
+        guard activeItemKey == itemKey else { return }
+        hideImmediately()
+    }
+
+    func hideImmediately() {
+        showDelayTask?.cancel()
+        showDelayTask = nil
+        activeItemKey = nil
+        isTooltipShown = false
+        alphaValue = 0.0
+        orderOut(nil)
+    }
+
+    private func applyContentAndPosition(payload: SecondaryHoverTooltipPayload, parentFrame: CGRect) {
+        let view = HoverLabelPillView(text: payload.text)
+        if let hosting = hostingView {
+            hosting.rootView = view
+        } else {
+            let hosting = NSHostingView(rootView: view)
+            hostingView = hosting
+            contentView = hosting
+        }
+
+        guard let hosting = hostingView else { return }
+        hosting.layoutSubtreeIfNeeded()
+        let fitted = hosting.fittingSize
+        let pillWidth = min(260.0, max(36.0, ceil(fitted.width)))
+        let pillHeight = max(22.0, ceil(fitted.height))
+
+        let targetScreen = NSScreen.screens.first { $0.frame.intersects(payload.slotScreenRect) }
+            ?? NSScreen.screens.first { $0.frame.intersects(parentFrame) }
+            ?? NSScreen.main
+        let screenFrame = targetScreen?.frame ?? CGRect(x: 0, y: 0, width: 1512, height: 982)
+        let visibleMinY = targetScreen?.visibleFrame.minY ?? screenFrame.minY
+
+        // 优先紧贴二级悬浮条下方 6pt；若靠近屏幕底边则自动翻到悬浮条上方 6pt
+        var originY = parentFrame.minY - Self.verticalGap - pillHeight
+        if originY < visibleMinY + Self.screenEdgeMargin {
+            originY = parentFrame.maxY + Self.verticalGap
+        }
+
+        let desiredX = payload.slotScreenRect.midX - pillWidth / 2.0
+        let minAllowedX = screenFrame.minX + Self.screenEdgeMargin
+        let maxAllowedX = max(minAllowedX, screenFrame.maxX - Self.screenEdgeMargin - pillWidth)
+        let clampedX = min(max(desiredX, minAllowedX), maxAllowedX)
+
+        setFrame(
+            CGRect(x: round(clampedX), y: round(originY), width: pillWidth, height: pillHeight),
+            display: true
+        )
+    }
+}
+
 /// 二级悬浮条底层无焦点面板：
 /// - 仅此功能悬浮层使用 macOS 26 原生 `NSGlassEffectView`（`.regular`, `cornerRadius = 14`）
 /// - 当系统开启「降低透明度」时自动切换为响应深浅色变化的 100% 不透明系统容器
@@ -45,6 +210,7 @@ final class SecondaryBarPanel: NSPanel {
     var triggerWindowFrameProvider: (() -> CGRect?)?
 
     private var hostingView: NSHostingView<AnyView>?
+    private let hoverLabelPanel = HoverLabelPanel()
     private var globalMouseMonitor: Any?
     private var localMouseMonitor: Any?
     private var localKeyMonitor: Any?
@@ -62,6 +228,8 @@ final class SecondaryBarPanel: NSPanel {
         isOpaque = false
         backgroundColor = .clear
         hasShadow = true
+        // 允许非激活状态下原生 Tooltip（右侧「原位展开 / 刷新 / 设置」）即时生效
+        allowsToolTipsWhenApplicationIsInactive = true
         // 必须先设 isFloatingPanel = true 再设 level = .popUpMenu（101），避免 isFloatingPanel 将 level 重置回 .floating（3）
         isFloatingPanel = true
         level = .popUpMenu
@@ -158,8 +326,27 @@ final class SecondaryBarPanel: NSPanel {
         }
     }
 
+    /// 更新或隐藏悬停图标的即时名称提示条
+    func updateHoverTooltip(_ payload: SecondaryHoverTooltipPayload?) {
+        guard isShowing, let payload else {
+            hoverLabelPanel.hideImmediately()
+            return
+        }
+        hoverLabelPanel.show(payload: payload, relativeTo: frame)
+    }
+
+    /// 仅当离开的是当前正在展示提示条的槽位时隐藏（防槽位 A 晚到的 mouseExited 误清槽位 B）
+    func clearHoverTooltip(forItemKey itemKey: String) {
+        hoverLabelPanel.hideIfMatching(itemKey: itemKey)
+    }
+
+    func hideHoverTooltip() {
+        hoverLabelPanel.hideImmediately()
+    }
+
     /// 平滑收起面板并卸载事件监听
     func dismiss(animated: Bool = true) {
+        hideHoverTooltip()
         removeDismissMonitors()
         guard isShowing else {
             orderOut(nil)
@@ -192,6 +379,7 @@ final class SecondaryBarPanel: NSPanel {
     }
 
     func teardown() {
+        hideHoverTooltip()
         removeDismissMonitors()
         if let observer = accessibilityObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(observer)
