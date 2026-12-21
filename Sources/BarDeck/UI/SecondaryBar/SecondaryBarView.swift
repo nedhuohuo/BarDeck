@@ -300,12 +300,7 @@ private struct SecondaryAppTileView: View {
     @State private var isPressed = false
 
     private var unreadBadgeText: String? {
-        guard let rawTitle = entry.item.axTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !rawTitle.isEmpty,
-              rawTitle != entry.item.appName else {
-            return nil
-        }
-        return rawTitle
+        UnreadBadgeParser.parse(axTitle: entry.item.axTitle, appName: entry.item.appName)
     }
 
     private var accessibilityText: String {
@@ -320,19 +315,20 @@ private struct SecondaryAppTileView: View {
             appGlyphView
                 .frame(width: 18, height: 18)
 
+            // 135pt 内宽下固定 56pt 保底可读宽度，并由 maxWidth: .infinity 承接剩余空间，避免右侧胶囊被拉伸
             Text(entry.item.appName)
                 .font(.system(size: 12.5, weight: .medium))
                 .foregroundStyle(ThemeTokens.textPrimary)
                 .lineLimit(1)
                 .truncationMode(.tail)
-
-            Spacer(minLength: 2)
+                .frame(minWidth: 56, maxWidth: .infinity, alignment: .leading)
 
             if let badge = unreadBadgeText {
                 Text(badge)
                     .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
                     .foregroundStyle(ThemeTokens.textSecondary)
                     .lineLimit(1)
+                    .truncationMode(.tail)
                     .padding(.horizontal, 5)
                     .padding(.vertical, 1.5)
                     .background(Capsule().fill(Color.primary.opacity(0.08)))
