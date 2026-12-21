@@ -55,9 +55,12 @@ final class BarDeckController: ObservableObject {
     private var secondaryRefreshTask: Task<Void, Never>?
     private var organizeFinishTask: Task<Void, Never>?
     private var organizeFinishTaskToken: UInt64 = 0
+    private var promoteFinishTask: Task<Void, Never>?
+    private var promoteFinishTaskToken: UInt64 = 0
     private var syncMenuBarTask: Task<Void, Never>?
     private var syncMenuBarTaskToken: UInt64 = 0
     private var activeClickForwardTask: Task<Void, Never>?
+    private var activeClickForwardTaskToken: UInt64 = 0
     private var logoutCheckTask: Task<Void, Never>?
 
     private var screenParametersObserver: NSObjectProtocol?
@@ -176,8 +179,13 @@ final class BarDeckController: ObservableObject {
         scanTask = nil
         secondaryRefreshTask?.cancel()
         secondaryRefreshTask = nil
+        organizeFinishTaskToken &+= 1
         organizeFinishTask?.cancel()
         organizeFinishTask = nil
+        promoteFinishTaskToken &+= 1
+        promoteFinishTask?.cancel()
+        promoteFinishTask = nil
+        syncMenuBarTaskToken &+= 1
         syncMenuBarTask?.cancel()
         syncMenuBarTask = nil
         screenHealDebounceTask?.cancel()
@@ -188,8 +196,7 @@ final class BarDeckController: ObservableObject {
         isFinishingOrganizeTopBar = false
         isSyncingMenuBar = false
         openedSecondaryByHover = false
-        activeClickForwardTask?.cancel()
-        activeClickForwardTask = nil
+        cancelActiveClickForwardTask()
         logoutCheckTask?.cancel()
         logoutCheckTask = nil
 
@@ -220,14 +227,20 @@ final class BarDeckController: ObservableObject {
         permissionSnapshot = snapshot
         operationalMode = snapshot.operationalMode
 
-        // 撤销辅助功能时必须彻底关闭 Popover、移除原位展开监听、取消整理与腾位引导状态
+        // 撤销辅助功能时必须彻底关闭 Popover、移除原位展开监听、递增 token 并取消在途异步任务
         if operationalMode == .blockedOnboarding {
-            activeClickForwardTask?.cancel()
-            activeClickForwardTask = nil
+            cancelActiveClickForwardTask()
+            organizeFinishTaskToken &+= 1
             organizeFinishTask?.cancel()
             organizeFinishTask = nil
+            promoteFinishTaskToken &+= 1
+            promoteFinishTask?.cancel()
+            promoteFinishTask = nil
+            syncMenuBarTaskToken &+= 1
             syncMenuBarTask?.cancel()
             syncMenuBarTask = nil
+            screenHealDebounceTask?.cancel()
+            screenHealDebounceTask = nil
             isOrganizingTopBar = false
             isFinishingOrganizeTopBar = false
             isSyncingMenuBar = false
@@ -250,10 +263,6 @@ final class BarDeckController: ObservableObject {
         }
     }
 
-    func handleScreenParametersChanged() {
-        scheduleScreenWakeCurtainHeal()
-    }
-
     func handleSystemWake() {
         syncPermissionsAndRuntimeState()
         scheduleScreenWakeCurtainHeal()
@@ -270,10 +279,10 @@ final class BarDeckController: ObservableObject {
             return
         }
 
-        // 防止点击状态栏图标关闭 `.transient` Popover 时，同一次鼠标事件再次触发打开
-        if secondaryMenuPopover.didDismissOnCurrentMouseEvent() {
-            return
-        }
+        cancelActiveClickForwardTask()
+        promoteFinishTaskToken &+= 1
+        promoteFinishTask?.cancel()
+        promoteFinishTask = nil
 
         // 若「移到顶部常驻」引导浮层正处于打开态，先同步关闭并归位幕布
         if promoteToVisibleItem != nil {
@@ -299,6 +308,11 @@ final class BarDeckController: ObservableObject {
             openOnboardingWindow()
             return
         }
+
+        cancelActiveClickForwardTask()
+        promoteFinishTaskToken &+= 1
+        promoteFinishTask?.cancel()
+        promoteFinishTask = nil
 
         if promoteToVisibleItem != nil {
             cancelPromoteToVisible()
@@ -438,19 +452,22 @@ final class BarDeckController: ObservableObject {
         secondaryRefreshTask?.cancel()
         secondaryRefreshTask = nil
 
+        // 仅在原生 Popover 确认成功弹出后才提交打开态、注册临时 Esc 热键与启动后台刷新，杜绝假打开与全局 Esc 劫持
+        let initialContent = makeSecondaryPopoverContent()
+        guard secondaryMenuPopover.show(
+            relativeTo: triggerButton,
+            rootView: initialContent.view,
+            contentSize: initialContent.size
+        ) else {
+            return
+        }
+
         openedSecondaryByHover = openedByHover
         isSecondaryBarOpen = true
         statusBarManager.updateSecondaryBarOpenState(true)
         hotkeyService.registerTemporaryEscapeHotKey { [weak self] in
             self?.closeSecondaryBar()
         }
-
-        let initialContent = makeSecondaryPopoverContent()
-        secondaryMenuPopover.show(
-            relativeTo: triggerButton,
-            rootView: initialContent.view,
-            contentSize: initialContent.size
-        )
 
         let signatureBeforeScan = secondaryPopoverRenderSignature()
         secondaryRefreshTask = Task { @MainActor [weak self] in
@@ -472,7 +489,7 @@ final class BarDeckController: ObservableObject {
         secondaryRefreshTask?.cancel()
         secondaryRefreshTask = nil
         openedSecondaryByHover = false
-        hoverMonitor.resetTimers()
+        hoverMonitor.suppressReopenUntilCursorLeavesTrigger()
 
         if isSecondaryBarOpen || secondaryMenuPopover.isShown {
             isSecondaryBarOpen = false
@@ -486,10 +503,14 @@ final class BarDeckController: ObservableObject {
     }
 
     private func handleSecondaryMenuPopoverDidClose() {
+        // 防止快速关闭再重开时陈旧的淡出回调误清新建打开态与新 Esc 热键
+        guard !secondaryMenuPopover.isShown else {
+            return
+        }
         secondaryRefreshTask?.cancel()
         secondaryRefreshTask = nil
         openedSecondaryByHover = false
-        hoverMonitor.resetTimers()
+        hoverMonitor.suppressReopenUntilCursorLeavesTrigger()
 
         if isSecondaryBarOpen {
             isSecondaryBarOpen = false
@@ -509,8 +530,10 @@ final class BarDeckController: ObservableObject {
         isFinishingOrganizeTopBar = false
         promoteToVisibleItem = nil
 
-        activeClickForwardTask?.cancel()
-        activeClickForwardTask = nil
+        cancelActiveClickForwardTask()
+        promoteFinishTaskToken &+= 1
+        promoteFinishTask?.cancel()
+        promoteFinishTask = nil
         closeSecondaryBar(animated: false)
         removeInPlaceAutoCollapseMonitors()
         syncMenuBarTaskToken &+= 1
@@ -609,7 +632,7 @@ final class BarDeckController: ObservableObject {
             guard !self.isTerminating, !Task.isCancelled, self.syncMenuBarTaskToken == myToken else { return }
 
             if self.operationalMode == .full && !self.isInPlaceExpanded && !self.isOrganizingTopBar {
-                self.statusBarManager.ensureCurtainSnappedLeftOfTrigger()
+                self.statusBarManager.ensureCurtainSnappedLeftOfTrigger(resetRetryBudget: true)
                 self.syncInPlaceExpandedFlag()
             }
             self.updateSecondaryMenuPopoverIfShown()
@@ -703,7 +726,7 @@ final class BarDeckController: ObservableObject {
                   self.promoteToVisibleItem == nil else {
                 return
             }
-            self.statusBarManager.ensureCurtainSnappedLeftOfTrigger()
+            self.statusBarManager.ensureCurtainSnappedLeftOfTrigger(resetRetryBudget: true)
         }
     }
 
@@ -786,11 +809,11 @@ final class BarDeckController: ObservableObject {
     private func secondaryPopoverRenderSignature() -> [String] {
         secondaryItems.map { item in
             let hasIcon = appIconsByKey[item.itemKey] != nil ? "1" : "0"
-            return "\(item.itemKey)|\(item.appName)|\(item.axTitle ?? "")|\(hasIcon)"
+            return "\(item.itemKey)|\(item.windowID)|\(item.appName)|\(item.axTitle ?? "")|\(hasIcon)"
         }
     }
 
-    /// 分层点击转发（带互斥防重入与退出取消守卫）
+    /// 分层点击转发（优先按 itemKey 取最新在线项拿到实时 windowID/bounds，带 token 防竞态）
     private func handleSecondaryItemClick(item: ScannedMenuBarItem, kind: SecondaryClickKind) {
         guard !isTerminating, activeClickForwardTask == nil else {
             return
@@ -798,16 +821,21 @@ final class BarDeckController: ObservableObject {
         guard let geometry = currentActiveGeometry() else {
             return
         }
-        let axElement = axElementsByKey[item.itemKey]
+        let liveItem = secondaryItems.first(where: { $0.itemKey == item.itemKey }) ?? item
+        let axElement = axElementsByKey[liveItem.itemKey]
 
+        activeClickForwardTaskToken &+= 1
+        let myToken = activeClickForwardTaskToken
         activeClickForwardTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
-                self.activeClickForwardTask = nil
+                if self.activeClickForwardTaskToken == myToken {
+                    self.activeClickForwardTask = nil
+                }
             }
 
             let outcome = await self.clickForwarder.forwardClick(
-                item: item,
+                item: liveItem,
                 axElement: axElement,
                 kind: kind,
                 geometry: geometry,
@@ -815,12 +843,12 @@ final class BarDeckController: ObservableObject {
                     self?.closeSecondaryBar(animated: false)
                 },
                 expandCurtain: { [weak self] in
-                    guard let self, !self.isTerminating else { return }
+                    guard let self, !self.isTerminating, self.activeClickForwardTaskToken == myToken else { return }
                     self.setCurtainStateAndSync(.expanded)
                 }
             )
 
-            guard !self.isTerminating, !Task.isCancelled else { return }
+            guard !self.isTerminating, !Task.isCancelled, self.activeClickForwardTaskToken == myToken else { return }
 
             switch outcome {
             case .axPressSucceeded:
@@ -831,6 +859,12 @@ final class BarDeckController: ObservableObject {
                 break
             }
         }
+    }
+
+    private func cancelActiveClickForwardTask() {
+        activeClickForwardTaskToken &+= 1
+        activeClickForwardTask?.cancel()
+        activeClickForwardTask = nil
     }
 
     // MARK: - 设置页 0ms 逻辑分组、调序与「移到顶部常驻」引导
@@ -863,31 +897,73 @@ final class BarDeckController: ObservableObject {
         guard !isTerminating, operationalMode == .full, !isOrganizingTopBar, !item.isSystemLocked else {
             return
         }
+        cancelActiveClickForwardTask()
+        promoteFinishTaskToken &+= 1
+        promoteFinishTask?.cancel()
+        promoteFinishTask = nil
         promoteToVisibleItem = item
         closeSecondaryBar(animated: false)
         removeInPlaceAutoCollapseMonitors()
         setCurtainStateAndSync(.expanded)
     }
 
+    /// 完成「移到顶部常驻」：展开态先扫描同步最新坐标，再同步 `collapseAndSnapCurtain()` 强制 0pt 吸合防重建闪烁
     func finishPromoteToVisible() {
         promoteToVisibleItem = nil
-        collapseInPlaceExpand()
-        refreshMenuBarScan()
+        promoteFinishTaskToken &+= 1
+        let myToken = promoteFinishTaskToken
+        promoteFinishTask?.cancel()
+        promoteFinishTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            var didSnapCurtain = false
+            defer {
+                if self.promoteFinishTaskToken == myToken {
+                    self.promoteFinishTask = nil
+                    if !didSnapCurtain,
+                       !self.isTerminating,
+                       self.operationalMode == .full,
+                       !self.isOrganizingTopBar,
+                       self.promoteToVisibleItem == nil,
+                       self.inPlaceCollapseMouseMonitor == nil,
+                       self.statusBarManager.curtainState == .expanded {
+                        self.statusBarManager.collapseAndSnapCurtain()
+                        self.syncInPlaceExpandedFlag()
+                    }
+                }
+            }
+
+            await self.performMenuBarScanAsync(skipCurtainSnapCheck: true)
+            guard !self.isTerminating, !Task.isCancelled, self.promoteFinishTaskToken == myToken else { return }
+
+            if self.operationalMode == .full && !self.isOrganizingTopBar {
+                self.statusBarManager.collapseAndSnapCurtain()
+                self.syncInPlaceExpandedFlag()
+                didSnapCurtain = true
+            }
+            self.saveConfigSilently()
+        }
     }
 
     func cancelPromoteToVisible() {
         promoteToVisibleItem = nil
+        promoteFinishTaskToken &+= 1
+        promoteFinishTask?.cancel()
+        promoteFinishTask = nil
         if statusBarManager.curtainState == .expanded {
             collapseInPlaceExpand()
         }
     }
 
-    /// 供 `.sheet(item:onDismiss:)` 调用：即使用户按 `Esc` 关闭浮层，也可靠归位 `curtainItem`
+    /// 供 `.sheet(item:onDismiss:)` 调用：仅在 `promoteToVisibleItem != nil`（如 Esc 隐式关闭）且无在途点击转发/整理态时兜底收起幕布
     func handlePromoteSheetDismissed() {
-        if promoteToVisibleItem != nil {
-            promoteToVisibleItem = nil
+        guard promoteToVisibleItem != nil else {
+            return
         }
-        if !isOrganizingTopBar && statusBarManager.curtainState == .expanded && inPlaceCollapseMouseMonitor == nil {
+        promoteToVisibleItem = nil
+        if !isOrganizingTopBar
+            && activeClickForwardTask == nil
+            && statusBarManager.curtainState == .expanded
+            && inPlaceCollapseMouseMonitor == nil {
             collapseInPlaceExpand()
         }
     }
@@ -1033,9 +1109,13 @@ final class BarDeckController: ObservableObject {
         resetFeedbackError = nil
 
         promoteToVisibleItem = nil
+        cancelActiveClickForwardTask()
         organizeFinishTaskToken &+= 1
         organizeFinishTask?.cancel()
         organizeFinishTask = nil
+        promoteFinishTaskToken &+= 1
+        promoteFinishTask?.cancel()
+        promoteFinishTask = nil
         syncMenuBarTaskToken &+= 1
         syncMenuBarTask?.cancel()
         syncMenuBarTask = nil
@@ -1160,7 +1240,13 @@ final class BarDeckController: ObservableObject {
 
     private func bindServiceCallbacks() {
         statusBarManager.onLeftClick = { [weak self] in
-            self?.handlePrimaryToggle()
+            guard let self else { return }
+            // 仅拦截同一 `.leftMouseDown` 刚触发 `.transient` 关闭 Popover 时的重复重开，绝不阻断全局快捷键
+            if self.secondaryMenuPopover.consumeDidDismissOnCurrentLeftMouseDown() {
+                self.hoverMonitor.suppressReopenUntilCursorLeavesTrigger()
+                return
+            }
+            self.handlePrimaryToggle()
         }
         statusBarManager.onToggleInPlaceExpand = { [weak self] in
             self?.toggleInPlaceExpand()

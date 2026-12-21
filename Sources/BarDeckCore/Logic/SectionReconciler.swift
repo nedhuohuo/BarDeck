@@ -111,6 +111,11 @@ public enum SectionReconciler {
         return controlCenterOwnerNames.contains(ownerName) || trimmedBundle == controlCenterBundleIdentifier
     }
 
+    /// 仅当明确携带 `com.apple.controlcenter` Bundle ID 时，才允许免屏录下凭 AX 属性识别系统模块（防止误伤 `bundleIdentifier == nil` 的第三方裸进程）
+    private static func isExplicitControlCenterBundle(_ bundleIdentifier: String?) -> Bool {
+        bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == controlCenterBundleIdentifier
+    }
+
     private static let lockedExactWindowNames: Set<String> = [
         "Clock",
         "ControlCenter",
@@ -181,12 +186,13 @@ public enum SectionReconciler {
                     return true
                 }
             }
-            if let axModule = resolveControlCenterModuleFromAX(
-                axIdentifier: axIdentifier,
-                axDescription: axDescription
-            ), axModule.isLocked {
-                return true
-            }
+        }
+        if isExplicitControlCenterBundle(bundleIdentifier),
+           let axModule = resolveControlCenterModuleFromAX(
+               axIdentifier: axIdentifier,
+               axDescription: axDescription
+           ), axModule.isLocked {
+            return true
         }
         if ownerName == "WindowServer" || ownerName == "Spotlight" || ownerName == "Siri" {
             return true
@@ -194,51 +200,91 @@ public enum SectionReconciler {
         return false
     }
 
-    /// 免屏幕录制权限场景下，依据 Control Center 项的 `axIdentifier` / `axDescription` 精准识别原生系统模块
+    /// 免屏幕录制权限场景下，仅针对 `com.apple.controlcenter` 项依据 AX 属性严格识别原生系统模块：
+    /// - 优先单独对 `axIdentifier` 按精确/段边界匹配；存在 `axIdentifier` 但未命中时绝不落回 `axDescription`
+    /// - 仅当 `axIdentifier` 为空时，对 `axDescription` 首段（精确或 `,`/`，`/`:`/`：` 前前缀）做精确词匹配，杜绝子串误锁
     private static func resolveControlCenterModuleFromAX(
         axIdentifier: String?,
         axDescription: String?
     ) -> (moduleKey: String, displayName: String, isLocked: Bool)? {
-        let combined = [axIdentifier, axDescription]
-            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-            .joined(separator: " ")
-        guard !combined.isEmpty else {
+        let trimmedID = axIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !trimmedID.isEmpty {
+            let lowerID = trimmedID.lowercased()
+            let segments = Set(
+                lowerID.split(whereSeparator: { $0 == "." || $0 == "-" || $0 == "_" }).map(String.init)
+            )
+
+            if lowerID == "clock" || segments.contains("clock") {
+                return ("Clock", "时钟", true)
+            }
+            if lowerID == "bentobox" || lowerID.hasPrefix("bentobox-")
+                || segments.contains("bentobox") || segments.contains("controlcenter") {
+                return ("BentoBox-0", "控制中心", true)
+            }
+            if segments.contains("wifi") || segments.contains("airport") {
+                return ("WiFi", "Wi-Fi", true)
+            }
+            if segments.contains("battery") {
+                return ("Battery", "电池", true)
+            }
+            if segments.contains("siri") {
+                return ("Siri", "Siri", true)
+            }
+            if segments.contains("spotlight") {
+                return ("Spotlight", "聚焦搜索", true)
+            }
+            if segments.contains("audiovideomodule") || segments.contains("audiovideo")
+                || segments.contains("privacyindicator") {
+                return ("PrivacyIndicator", "隐私指示器", true)
+            }
+            if segments.contains("screencapture") {
+                return ("ScreenCapture", "屏幕录制指示器", true)
+            }
+            if segments.contains("sound") || segments.contains("volume") {
+                return ("Sound", "声音", false)
+            }
+            if segments.contains("focusmodes") || segments.contains("focus") {
+                return ("FocusModes", "专注模式", false)
+            }
             return nil
         }
-        let lower = combined.lowercased()
 
-        if lower.contains("clock") || combined.contains("时钟") {
+        let trimmedDesc = axDescription?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !trimmedDesc.isEmpty else {
+            return nil
+        }
+        // 取主标签段（去掉 macOS VoiceOver 在逗号/冒号后追加的实时状态值，如 "电池，92%" 或 "Wi-Fi, Connected"）
+        let primaryLabel: String
+        if let sepIndex = trimmedDesc.firstIndex(where: { $0 == "," || $0 == "，" || $0 == ":" || $0 == "：" }) {
+            primaryLabel = trimmedDesc[..<sepIndex].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        } else {
+            primaryLabel = trimmedDesc.lowercased()
+        }
+
+        switch primaryLabel {
+        case "clock", "时钟":
             return ("Clock", "时钟", true)
-        }
-        if lower.contains("bentobox") || lower.contains("controlcenter") || lower.contains("control center") || combined.contains("控制中心") {
+        case "bentobox", "controlcenter", "control center", "控制中心":
             return ("BentoBox-0", "控制中心", true)
-        }
-        if lower.contains("wifi") || lower.contains("wi-fi") || combined.contains("无线局域网") {
+        case "wifi", "wi-fi", "无线局域网":
             return ("WiFi", "Wi-Fi", true)
-        }
-        if lower.contains("battery") || combined.contains("电池") {
+        case "battery", "电池":
             return ("Battery", "电池", true)
-        }
-        if lower.contains("siri") {
+        case "siri":
             return ("Siri", "Siri", true)
-        }
-        if lower.contains("spotlight") || combined.contains("聚焦") {
+        case "spotlight", "聚焦", "聚焦搜索":
             return ("Spotlight", "聚焦搜索", true)
-        }
-        if lower.contains("audiovideo") || lower.contains("privacy") || combined.contains("隐私") {
+        case "privacy indicator", "privacyindicator", "隐私指示器", "音频和视频":
             return ("PrivacyIndicator", "隐私指示器", true)
-        }
-        if lower.contains("screencapture") || combined.contains("屏幕录制") {
+        case "screen capture", "screencapture", "屏幕录制", "屏幕录制指示器":
             return ("ScreenCapture", "屏幕录制指示器", true)
-        }
-        if lower.contains("sound") || lower.contains("volume") || combined.contains("声音") || combined.contains("音量") {
+        case "sound", "volume", "声音", "音量":
             return ("Sound", "声音", false)
-        }
-        if lower.contains("focus") || combined.contains("专注") {
+        case "focus", "focus modes", "专注", "专注模式":
             return ("FocusModes", "专注模式", false)
+        default:
+            return nil
         }
-        return nil
     }
 
     /// 将扫描层原始窗口数据规范化为具备稳定 `itemKey` 的在线项。
@@ -275,7 +321,7 @@ public enum SectionReconciler {
                 $0.lowercased() != controlCenterBundleIdentifier
             } ?? false
             let isCCOwned = isControlCenterOwned(ownerName: raw.ownerName, bundleIdentifier: effectiveBundleID)
-            let ccAXModule = (isCCOwned && !isThirdPartyBundleID)
+            let ccAXModule = isExplicitControlCenterBundle(effectiveBundleID)
                 ? resolveControlCenterModuleFromAX(axIdentifier: raw.axIdentifier, axDescription: raw.axDescription)
                 : nil
 

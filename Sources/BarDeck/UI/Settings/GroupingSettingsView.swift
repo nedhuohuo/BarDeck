@@ -77,10 +77,10 @@ struct GroupingSettingsView: View {
                 // 区块 A：顶部常驻可见区（物理同步 · 只读）
                 visibleSectionCard
 
-                // 区块 B：主力双区逻辑拖拽板（二级悬浮栏 ↔ 彻底隐藏，0ms 即时生效）
+                // 区块 B：主力双区逻辑拖拽板（二级应用菜单 ↔ 彻底隐藏，0ms 即时生效）
                 logicalSectionCard(
-                    title: "二级悬浮栏区",
-                    subtitle: "呼出悬浮条时按以下顺序展示；新发现的收纳图标默认进入此区",
+                    title: "二级应用菜单区",
+                    subtitle: "呼出二级应用菜单时按以下顺序展示；新发现的收纳图标默认进入此区",
                     emptyPlaceholder: "将下方图标拖入此处，或在顶部按住 ⌘ 将图标拖到 BarDeck 左侧",
                     section: .secondary,
                     items: controller.secondaryItems,
@@ -89,8 +89,8 @@ struct GroupingSettingsView: View {
 
                 logicalSectionCard(
                     title: "彻底隐藏区",
-                    subtitle: "平时与二级悬浮条均不显示，仅在此处可见，随时可拖回二级悬浮栏",
-                    emptyPlaceholder: "拖入不想在悬浮条看到的低频后台图标",
+                    subtitle: "平时与二级应用菜单均不显示，仅在此处可见，随时可拖回二级应用菜单",
+                    emptyPlaceholder: "拖入不想在二级应用菜单看到的低频后台图标",
                     section: .hidden,
                     items: controller.hiddenItems,
                     isTargeted: $isHiddenZoneTargeted
@@ -180,7 +180,7 @@ struct GroupingSettingsView: View {
                 Text("检测到系统已开启“自动隐藏菜单栏”")
                     .font(.headline)
                     .foregroundStyle(ThemeTokens.textPrimary)
-                Text("唤起悬浮条与点击转发需先唤出系统菜单栏，响应可能略有短暂延迟，核心功能仍正常可用。")
+                Text("唤起二级应用菜单与点击转发需先唤出系统菜单栏，响应可能略有短暂延迟，核心功能仍正常可用。")
                     .font(.callout)
                     .foregroundStyle(ThemeTokens.textSecondary)
             }
@@ -366,7 +366,7 @@ struct GroupingSettingsView: View {
         )
     }
 
-    // MARK: - 区块 B：二级悬浮栏 / 彻底隐藏 逻辑拖拽板
+    // MARK: - 区块 B：二级应用菜单 / 彻底隐藏 逻辑拖拽板
 
     private func logicalSectionCard(
         title: String,
@@ -565,7 +565,7 @@ private struct VisibleItemChip: View {
         .accessibilityLabel(item.isSystemLocked ? "\(item.appName)，系统固定项" : "\(item.appName)，常驻可见")
         .accessibilityHint(
             item.isSystemLocked
-                ? "受系统保护，不可移入二级悬浮栏或彻底隐藏"
+                ? "受系统保护，不可移入二级应用菜单或彻底隐藏"
                 : "在屏幕顶部菜单栏按住 Command 键拖动以调整位置"
         )
     }
@@ -584,7 +584,7 @@ private struct DraggableStorageChip: View {
     let onPromoteToVisible: () -> Void
 
     private var sectionDisplayName: String {
-        section == .secondary ? "二级悬浮栏区" : "彻底隐藏区"
+        section == .secondary ? "二级应用菜单区" : "彻底隐藏区"
     }
 
     var body: some View {
@@ -614,7 +614,7 @@ private struct DraggableStorageChip: View {
                 if section == .secondary {
                     Button("移至彻底隐藏") { onMoveSection(.hidden) }
                 } else {
-                    Button("移回二级悬浮栏") { onMoveSection(.secondary) }
+                    Button("移回二级应用菜单") { onMoveSection(.secondary) }
                 }
 
                 Button("向左移一位") { onNudge(-1) }
@@ -652,7 +652,7 @@ private struct DraggableStorageChip: View {
         .help(item.appName)
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(item.appName)，位于\(sectionDisplayName)第 \(orderPosition) 位")
-        .accessibilityAction(named: Text(section == .secondary ? "移至彻底隐藏" : "移回二级悬浮栏")) {
+        .accessibilityAction(named: Text(section == .secondary ? "移至彻底隐藏" : "移回二级应用菜单")) {
             onMoveSection(section == .secondary ? .hidden : .secondary)
         }
         .accessibilityAction(named: Text("前移")) {
@@ -685,21 +685,17 @@ private struct DraggableStorageChip: View {
                     .resizable()
                     .aspectRatio(contentMode: .fit)
                     .frame(width: 18, height: 18)
-            } else {
-                Text(firstVisibleInitial(of: item.appName))
+            } else if let first = item.appName.trimmingCharacters(in: .whitespacesAndNewlines).first {
+                Text(String(first).uppercased())
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(ThemeTokens.textPrimary)
+            } else {
+                Image(systemName: "app")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(ThemeTokens.textSecondary)
             }
         }
         .frame(width: 24, height: 24)
-    }
-
-    private func firstVisibleInitial(of text: String) -> String {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let first = trimmed.first else {
-            return "A"
-        }
-        return String(first).uppercased()
     }
 }
 

@@ -24,10 +24,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         controller.syncPermissionsAndRuntimeState()
     }
 
-    func applicationDidChangeScreenParameters(_ notification: Notification) {
-        controller.handleScreenParametersChanged()
-    }
-
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         // 菜单栏常驻应用关闭设置窗或引导窗后保持常驻
         false

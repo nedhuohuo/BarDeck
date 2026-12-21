@@ -75,7 +75,7 @@ struct GeneralSettingsView: View {
                             Text("全局呼出快捷键")
                                 .font(.body)
                                 .foregroundStyle(ThemeTokens.textPrimary)
-                            Text("在任意应用中快速呼出或收起二级悬浮条（需包含修饰键，不支持 ⌘W / ⌘Q）")
+                            Text("在任意应用中快速呼出或收起二级应用菜单（需包含修饰键，不支持 ⌘W / ⌘Q）")
                                 .font(.callout)
                                 .foregroundStyle(ThemeTokens.textSecondary)
                         }
@@ -238,7 +238,7 @@ struct GeneralSettingsView: View {
                 HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle")
                         .foregroundStyle(ThemeTokens.textSecondary)
-                    Text("当前 macOS 版本暂不支持间距调整 — 此限制不影响 BarDeck 核心分组与二级悬浮条功能。")
+                    Text("当前 macOS 版本暂不支持间距调整 — 此限制不影响 BarDeck 核心分组与二级应用菜单功能。")
                         .font(.callout)
                         .foregroundStyle(ThemeTokens.textSecondary)
                 }
@@ -503,7 +503,7 @@ struct HotkeyRecorderView: View {
             stopRecording()
         }
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("呼出二级悬浮条全局快捷键")
+        .accessibilityLabel("呼出二级应用菜单全局快捷键")
         .accessibilityValue(combo.map { "当前为 \($0.displayString)" } ?? "未设置")
         .accessibilityHint("按空格开始录制，按 Delete 清除")
     }

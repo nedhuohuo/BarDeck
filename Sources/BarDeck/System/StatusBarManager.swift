@@ -109,6 +109,7 @@ final class StatusBarManager: NSObject {
                     } catch {
                         return
                     }
+                    guard !Task.isCancelled else { return }
                     self?.ensureCurtainSnappedLeftOfTrigger()
                 }
             }
@@ -139,12 +140,14 @@ final class StatusBarManager: NSObject {
         curtainState = .collapsed
         postCollapseVerifyTask?.cancel()
         postCollapseVerifyTask = nil
+        lastSnapTriggerPreferred = nil
+        snapRetryCountForCurrentTriggerPos = 0
         rebuildAndSnapCurtainLeftOfTrigger()
         updateTriggerAppearance()
     }
 
     /// 校验隐藏幕布是否紧贴 `triggerItem` 紧左侧（容差 4pt）；若存在夹缝插队或左右反转则自动重建吸合（AC-15）
-    func ensureCurtainSnappedLeftOfTrigger() {
+    func ensureCurtainSnappedLeftOfTrigger(resetRetryBudget: Bool = false) {
         guard currentMode != .blockedOnboarding,
               curtainState == .collapsed,
               !isCurtainSnapInFlight else {
@@ -152,6 +155,10 @@ final class StatusBarManager: NSObject {
         }
         guard let triggerFrame = triggerItem?.button?.window?.frame, triggerFrame.width > 0 else {
             return
+        }
+
+        if resetRetryBudget {
+            snapRetryCountForCurrentTriggerPos = 0
         }
 
         let triggerPreferred = resolveCurrentTriggerPreferredPosition(triggerFrame: triggerFrame)
@@ -199,6 +206,8 @@ final class StatusBarManager: NSObject {
         postCollapseVerifyTask?.cancel()
         postCollapseVerifyTask = nil
         isCurtainSnapInFlight = false
+        lastSnapTriggerPreferred = nil
+        snapRetryCountForCurrentTriggerPos = 0
 
         if let observer = triggerMoveObserver {
             NotificationCenter.default.removeObserver(observer)
@@ -421,6 +430,8 @@ final class StatusBarManager: NSObject {
         postCollapseVerifyTask?.cancel()
         postCollapseVerifyTask = nil
         isCurtainSnapInFlight = false
+        lastSnapTriggerPreferred = nil
+        snapRetryCountForCurrentTriggerPos = 0
 
         guard let curtain = curtainItem else { return }
         curtain.length = 0.0

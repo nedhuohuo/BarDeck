@@ -262,10 +262,6 @@ final class MenuBarScanner {
             return DetachedScanPayload(items: [], axElementsByKey: [:], primaryTriggerMinX: nil)
         }
 
-        let axRecords = accessibilityTrusted
-            ? collectAXExtraMenuBarItems(workspaceApps: workspaceApps)
-            : []
-
         guard !Task.isCancelled else {
             return DetachedScanPayload(items: [], axElementsByKey: [:], primaryTriggerMinX: nil)
         }
@@ -296,7 +292,11 @@ final class MenuBarScanner {
                 continue
             }
 
-            let ownerPID = Int32((entry[kCGWindowOwnerPID as String] as? Int) ?? 0)
+            guard let rawPID = entry[kCGWindowOwnerPID as String] as? Int,
+                  let ownerPID = Int32(exactly: rawPID),
+                  ownerPID > 0 else {
+                continue
+            }
             let ownerName = (entry[kCGWindowOwnerName as String] as? String) ?? ""
             let cgWindowName = entry[kCGWindowName as String] as? String
             primaryBandWindows.append(
@@ -308,6 +308,18 @@ final class MenuBarScanner {
                     bounds: bounds
                 )
             )
+        }
+
+        // 将 Layer 25 真实窗口 ownerPID 并入 AX 扫描集，零全系统进程遍历开销即可覆盖裸 LaunchAgent/.appex
+        let cgOwnerPIDs = Array(Set(primaryBandWindows.map(\.ownerPID)))
+            .filter { $0 > 1 && $0 != ownPID }
+
+        let axRecords = accessibilityTrusted
+            ? collectAXExtraMenuBarItems(workspaceApps: workspaceApps, extraOwnerPIDs: cgOwnerPIDs)
+            : []
+
+        guard !Task.isCancelled else {
+            return DetachedScanPayload(items: [], axElementsByKey: [:], primaryTriggerMinX: nil)
         }
 
         let primaryCurtain = primaryBandWindows.first { win in
@@ -493,9 +505,10 @@ final class MenuBarScanner {
         return primaryBandWindows.filter { keptIDs.contains($0.windowID) }
     }
 
-    /// 快速采集 `AXExtrasMenuBar`：仅遍历 `workspaceApps` + 白名单系统状态栏代理（~50ms，不扫全系统 CLI 进程）
+    /// 快速采集 `AXExtrasMenuBar`：遍历 `workspaceApps` + Layer 25 真实 `ownerPID` + 白名单系统代理（不扫全系统 CLI 进程）
     private nonisolated static func collectAXExtraMenuBarItems(
-        workspaceApps: [WorkspaceAppSnapshot]
+        workspaceApps: [WorkspaceAppSnapshot],
+        extraOwnerPIDs: [pid_t]
     ) -> [AXExtraItemRecord] {
         var workspaceByPID: [pid_t: WorkspaceAppSnapshot] = [:]
         var candidatePIDs: [pid_t] = []
@@ -508,6 +521,13 @@ final class MenuBarScanner {
             workspaceByPID[app.pid] = app
             if seenPIDs.insert(app.pid).inserted {
                 candidatePIDs.append(app.pid)
+            }
+        }
+
+        for pid in extraOwnerPIDs {
+            guard pid > 1 && pid != currentPID else { continue }
+            if seenPIDs.insert(pid).inserted {
+                candidatePIDs.append(pid)
             }
         }
 

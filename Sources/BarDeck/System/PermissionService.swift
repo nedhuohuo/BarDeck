@@ -239,8 +239,7 @@ final class PermissionService {
             moveEvent.post(tap: .cghidEventTap)
         }
 
-        let effectiveTimeoutMs = max(timeoutMs, 500)
-        let deadline = Date().addingTimeInterval(Double(effectiveTimeoutMs) / 1000.0)
+        let deadline = Date().addingTimeInterval(Double(timeoutMs) / 1000.0)
 
         while Date() < deadline {
             if Task.isCancelled {

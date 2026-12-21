@@ -915,9 +915,57 @@ final class SectionReconcilerTests: XCTestCase {
             SectionReconciler.isSystemLockedItem(
                 cgWindowName: nil,
                 ownerName: "ControlCenter",
-                bundleIdentifier: nil,
+                bundleIdentifier: "com.apple.controlcenter",
                 axIdentifier: nil,
                 axDescription: "控制中心"
+            )
+        )
+        // 无 bundleIdentifier（nil）时绝不凭 AX 属性误判或劫持（防非 .app 第三方裸进程被误锁）
+        XCTAssertFalse(
+            SectionReconciler.isSystemLockedItem(
+                cgWindowName: nil,
+                ownerName: "ControlCenter",
+                bundleIdentifier: nil,
+                axIdentifier: "com.apple.menuextra.clock",
+                axDescription: "时钟"
+            )
+        )
+        // 即使在 com.apple.controlcenter 下，NowPlaying 等含 Clock/Battery/Siri 子串的描述或未命中 axIdentifier 也不得被误锁
+        XCTAssertFalse(
+            SectionReconciler.isSystemLockedItem(
+                cgWindowName: nil,
+                ownerName: "Control Center",
+                bundleIdentifier: "com.apple.controlcenter",
+                axIdentifier: "com.apple.menuextra.nowplaying",
+                axDescription: "Clock Song - Battery Remix (Siri)"
+            )
+        )
+        XCTAssertFalse(
+            SectionReconciler.isSystemLockedItem(
+                cgWindowName: nil,
+                ownerName: "Control Center",
+                bundleIdentifier: "com.apple.controlcenter",
+                axIdentifier: nil,
+                axDescription: "正在播放 Clock 歌曲"
+            )
+        )
+        // 带逗号/冒号状态后缀的系统描述（如 "电池，92%" / "Wi-Fi, MyClockHotspot"）仍按首段主标签精准识别
+        XCTAssertTrue(
+            SectionReconciler.isSystemLockedItem(
+                cgWindowName: nil,
+                ownerName: "Control Center",
+                bundleIdentifier: "com.apple.controlcenter",
+                axIdentifier: nil,
+                axDescription: "Wi-Fi，MyClockHotspot"
+            )
+        )
+        XCTAssertTrue(
+            SectionReconciler.isSystemLockedItem(
+                cgWindowName: nil,
+                ownerName: "Control Center",
+                bundleIdentifier: "com.apple.controlcenter",
+                axIdentifier: nil,
+                axDescription: "电池，92%"
             )
         )
         XCTAssertTrue(
@@ -1030,6 +1078,32 @@ final class SectionReconcilerTests: XCTestCase {
                 axDescription: "电池",
                 appDisplayName: "BatteryBuddy",
                 bounds: CGRect(x: 650, y: 0, width: 28, height: 24)
+            ),
+            // 非 .app 裸进程（bundleIdentifier == nil）即便 axDescription 含 Clock 也不得被误锁或归入 system.cc.*
+            RawScannedMenuBarItem(
+                windowID: 966,
+                ownerPID: 401,
+                ownerName: "Control Center",
+                bundleIdentifier: nil,
+                cgWindowName: nil,
+                axTitle: nil,
+                axIdentifier: "Clock",
+                axDescription: "时钟",
+                appDisplayName: nil,
+                bounds: CGRect(x: 610, y: 0, width: 28, height: 24)
+            ),
+            // com.apple.controlcenter 下的 NowPlaying 含 Clock 子串描述也不得被误锁为系统时钟
+            RawScannedMenuBarItem(
+                windowID: 967,
+                ownerPID: 100,
+                ownerName: "Control Center",
+                bundleIdentifier: "com.apple.controlcenter",
+                cgWindowName: nil,
+                axTitle: nil,
+                axIdentifier: "com.apple.menuextra.nowplaying",
+                axDescription: "Clock Song",
+                appDisplayName: "控制中心",
+                bounds: CGRect(x: 570, y: 0, width: 28, height: 24)
             )
         ])
 
@@ -1059,6 +1133,12 @@ final class SectionReconcilerTests: XCTestCase {
         XCTAssertEqual(byWindowID[965]?.appName, "BatteryBuddy")
         XCTAssertEqual(byWindowID[965]?.isSystemLocked, false)
 
+        XCTAssertEqual(byWindowID[966]?.itemKey, "unattributed::wid::966")
+        XCTAssertEqual(byWindowID[966]?.isSystemLocked, false)
+
+        XCTAssertEqual(byWindowID[967]?.itemKey, "com.apple.controlcenter::id::com.apple.menuextra.nowplaying")
+        XCTAssertEqual(byWindowID[967]?.isSystemLocked, false)
+
         // 对账时即使 Clock/BentoBox/WiFi 坐标位于 triggerMinX (1100) 左侧，也必须被强制锁定在 visibleItems
         let reconciled = SectionReconciler.reconcile(
             scanned: normalized,
@@ -1072,7 +1152,13 @@ final class SectionReconcilerTests: XCTestCase {
         )
         XCTAssertEqual(
             reconciled.secondaryItems.map(\.itemKey),
-            ["com.thirdparty.battery::id::main", "system.cc.Sound", "system.cc.FocusModes"]
+            [
+                "com.apple.controlcenter::id::com.apple.menuextra.nowplaying",
+                "unattributed::wid::966",
+                "com.thirdparty.battery::id::main",
+                "system.cc.Sound",
+                "system.cc.FocusModes"
+            ]
         )
     }
 }

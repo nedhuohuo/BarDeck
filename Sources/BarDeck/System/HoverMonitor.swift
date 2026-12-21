@@ -5,7 +5,7 @@ import Foundation
 /// - 仅监听全局与本地 `.mouseMoved`（零输入监控权限、零 `.keyDown`）
 /// - 光标进入 `triggerFrame.insetBy(dx: -4, dy: -4)` 停留 150ms 自动呼出 Popover
 /// - 仅当 Popover 由悬停呼出时，光标离开「触发图标 ∪ Popover ∪ 两者垂直桥接带」280ms 后自动收起
-/// - 用户主动点击触发图标打开时走原生 `.transient` 交互，不因移开鼠标误关
+/// - 用户主动点击/Esc 关闭后，若光标仍停留在触发图标上则要求移开一次再重新武装，避免 150ms 立即弹回
 @MainActor
 final class HoverMonitor {
     static let openDwellSeconds: TimeInterval = 0.15
@@ -19,11 +19,23 @@ final class HoverMonitor {
     var isPopoverOpenProvider: (() -> Bool)?
     var wasOpenedByHoverProvider: (() -> Bool)?
 
-    private var globalMoveMonitor: Any?
-    private var localMoveMonitor: Any?
-    private var openDwellTimer: Timer?
-    private var closeLeaveTimer: Timer?
+    private nonisolated(unsafe) var globalMoveMonitor: Any?
+    private nonisolated(unsafe) var localMoveMonitor: Any?
+    private nonisolated(unsafe) var openDwellTimer: Timer?
+    private nonisolated(unsafe) var closeLeaveTimer: Timer?
+    private var requireCursorLeaveBeforeReopen = false
     private(set) var isEnabled = false
+
+    deinit {
+        if let monitor = globalMoveMonitor {
+            NSEvent.removeMonitor(monitor)
+        }
+        if let monitor = localMoveMonitor {
+            NSEvent.removeMonitor(monitor)
+        }
+        openDwellTimer?.invalidate()
+        closeLeaveTimer?.invalidate()
+    }
 
     func setEnabled(_ enabled: Bool) {
         if enabled {
@@ -37,6 +49,7 @@ final class HoverMonitor {
 
     func stopMonitoring() {
         isEnabled = false
+        requireCursorLeaveBeforeReopen = false
         if let monitor = globalMoveMonitor {
             NSEvent.removeMonitor(monitor)
             globalMoveMonitor = nil
@@ -54,6 +67,18 @@ final class HoverMonitor {
         cancelCloseLeaveTimer()
     }
 
+    /// 主动点击/Esc 关闭 Popover 后调用：若光标此刻仍在触发图标上，要求光标离开触发图标一次后再重新武装悬停展开
+    func suppressReopenUntilCursorLeavesTrigger() {
+        cancelOpenDwellTimer()
+        cancelCloseLeaveTimer()
+        if let triggerFrame = triggerWindowFrameProvider?(),
+           triggerFrame.insetBy(dx: -4.0, dy: -4.0).contains(NSEvent.mouseLocation) {
+            requireCursorLeaveBeforeReopen = true
+        } else {
+            requireCursorLeaveBeforeReopen = false
+        }
+    }
+
     private func startMonitoring() {
         if let monitor = globalMoveMonitor {
             NSEvent.removeMonitor(monitor)
@@ -67,27 +92,30 @@ final class HoverMonitor {
         cancelCloseLeaveTimer()
 
         globalMoveMonitor = NSEvent.addGlobalMonitorForEvents(matching: .mouseMoved) { [weak self] _ in
-            let location = NSEvent.mouseLocation
-            Task { @MainActor [weak self] in
-                self?.handleMouseMoved(toAppKitPoint: location)
+            MainActor.assumeIsolated {
+                self?.handleMouseMoved(toAppKitPoint: NSEvent.mouseLocation)
             }
         }
 
         localMoveMonitor = NSEvent.addLocalMonitorForEvents(matching: .mouseMoved) { [weak self] event in
-            let location = NSEvent.mouseLocation
-            self?.handleMouseMoved(toAppKitPoint: location)
+            self?.handleMouseMoved(toAppKitPoint: NSEvent.mouseLocation)
             return event
         }
     }
 
     private func handleMouseMoved(toAppKitPoint point: CGPoint) {
         guard isEnabled else { return }
-        let isOpen = isPopoverOpenProvider?() ?? false
+        guard let isOpen = isPopoverOpenProvider?() else { return }
 
         if !isOpen {
             cancelCloseLeaveTimer()
             guard let triggerFrame = triggerWindowFrameProvider?(),
                   triggerFrame.insetBy(dx: -4.0, dy: -4.0).contains(point) else {
+                requireCursorLeaveBeforeReopen = false
+                cancelOpenDwellTimer()
+                return
+            }
+            if requireCursorLeaveBeforeReopen {
                 cancelOpenDwellTimer()
                 return
             }
@@ -95,11 +123,13 @@ final class HoverMonitor {
                 openDwellTimer = Timer.scheduledTimer(
                     withTimeInterval: Self.openDwellSeconds,
                     repeats: false
-                ) { [weak self] _ in
-                    Task { @MainActor [weak self] in
-                        guard let self, self.isEnabled else { return }
+                ) { [weak self] firedTimer in
+                    MainActor.assumeIsolated {
+                        guard let self, self.isEnabled, firedTimer === self.openDwellTimer else { return }
                         self.openDwellTimer = nil
-                        guard !(self.isPopoverOpenProvider?() ?? false),
+                        guard let currentlyOpen = self.isPopoverOpenProvider?(),
+                              !currentlyOpen,
+                              !self.requireCursorLeaveBeforeReopen,
                               let latestTrigger = self.triggerWindowFrameProvider?(),
                               latestTrigger.insetBy(dx: -4.0, dy: -4.0).contains(NSEvent.mouseLocation) else {
                             return
@@ -127,9 +157,9 @@ final class HoverMonitor {
             closeLeaveTimer = Timer.scheduledTimer(
                 withTimeInterval: Self.closeLeaveDelaySeconds,
                 repeats: false
-            ) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    guard let self, self.isEnabled else { return }
+            ) { [weak self] firedTimer in
+                MainActor.assumeIsolated {
+                    guard let self, self.isEnabled, firedTimer === self.closeLeaveTimer else { return }
                     self.closeLeaveTimer = nil
                     guard self.isPopoverOpenProvider?() == true,
                           self.wasOpenedByHoverProvider?() == true else {

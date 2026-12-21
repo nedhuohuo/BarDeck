@@ -75,6 +75,14 @@ private final class TileMouseCatcherView: NSView {
         true
     }
 
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil {
+            onHoverChanged?(false)
+            onPressChanged?(false)
+        }
+    }
+
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let existing = trackingAreaRef {
@@ -328,6 +336,7 @@ private struct SecondaryAppTileView: View {
                     .padding(.horizontal, 5)
                     .padding(.vertical, 1.5)
                     .background(Capsule().fill(Color.primary.opacity(0.08)))
+                    .layoutPriority(1)
             }
         }
         .padding(.horizontal, 8)
@@ -379,24 +388,28 @@ private struct SecondaryAppTileView: View {
         }
     }
 
-    /// 精致单色首字母圆角徽章（消灭 macOS 默认白纸网格图标）
+    /// 精致单色首字母圆角徽章；应用名为空时使用中性 SF Symbol `app`（绝不伪造字母、绝不显示白纸网格图）
+    @ViewBuilder
     private var initialLetterBadge: some View {
-        let initial = firstVisibleInitial(of: entry.item.appName)
-        return Text(initial)
-            .font(.system(size: 10.5, weight: .semibold))
-            .foregroundStyle(ThemeTokens.textPrimary)
-            .frame(width: 18, height: 18)
-            .background(
-                RoundedRectangle(cornerRadius: 4.5)
-                    .fill(Color.primary.opacity(0.11))
-            )
-    }
-
-    private func firstVisibleInitial(of text: String) -> String {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let first = trimmed.first else {
-            return "A"
+        let trimmed = entry.item.appName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let first = trimmed.first {
+            Text(String(first).uppercased())
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(ThemeTokens.textPrimary)
+                .frame(width: 18, height: 18)
+                .background(
+                    RoundedRectangle(cornerRadius: 4.5)
+                        .fill(Color.primary.opacity(0.11))
+                )
+        } else {
+            Image(systemName: "app")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(ThemeTokens.textSecondary)
+                .frame(width: 18, height: 18)
+                .background(
+                    RoundedRectangle(cornerRadius: 4.5)
+                        .fill(Color.primary.opacity(0.11))
+                )
         }
-        return String(first).uppercased()
     }
 }
