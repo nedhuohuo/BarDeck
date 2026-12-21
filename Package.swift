@@ -16,7 +16,6 @@ let package = Package(
             path: "Sources/BarDeckCore",
             linkerSettings: [
                 .linkedFramework("CoreGraphics"),
-                .linkedFramework("ImageIO"),
                 .linkedFramework("ServiceManagement")
             ]
         ),
@@ -29,7 +28,6 @@ let package = Package(
                 .linkedFramework("SwiftUI"),
                 .linkedFramework("CoreGraphics"),
                 .linkedFramework("ApplicationServices"),
-                .linkedFramework("ScreenCaptureKit"),
                 .linkedFramework("Carbon"),
                 .linkedFramework("ServiceManagement")
             ]

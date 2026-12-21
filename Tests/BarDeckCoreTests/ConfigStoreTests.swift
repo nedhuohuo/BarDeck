@@ -128,16 +128,16 @@ final class ConfigStoreTests: XCTestCase {
     }
 
     func testOperationalModeStateMachine() {
-        let blocked1 = PermissionSnapshot(accessibilityTrusted: false, screenRecordingGranted: false)
-        XCTAssertEqual(blocked1.operationalMode, .blockedOnboarding)
+        let blocked = PermissionSnapshot(accessibilityTrusted: false, menuBarAutoHidden: false)
+        XCTAssertEqual(blocked.operationalMode, .blockedOnboarding)
 
-        let blocked2 = PermissionSnapshot(accessibilityTrusted: false, screenRecordingGranted: true)
-        XCTAssertEqual(blocked2.operationalMode, .blockedOnboarding)
+        let blockedAutoHidden = PermissionSnapshot(accessibilityTrusted: false, menuBarAutoHidden: true)
+        XCTAssertEqual(blockedAutoHidden.operationalMode, .blockedOnboarding)
 
-        let degraded = PermissionSnapshot(accessibilityTrusted: true, screenRecordingGranted: false)
-        XCTAssertEqual(degraded.operationalMode, .degradedInPlace)
-
-        let full = PermissionSnapshot(accessibilityTrusted: true, screenRecordingGranted: true)
+        let full = PermissionSnapshot(accessibilityTrusted: true, menuBarAutoHidden: false)
         XCTAssertEqual(full.operationalMode, .full)
+
+        let fullAutoHidden = PermissionSnapshot(accessibilityTrusted: true, menuBarAutoHidden: true)
+        XCTAssertEqual(fullAutoHidden.operationalMode, .full)
     }
 }

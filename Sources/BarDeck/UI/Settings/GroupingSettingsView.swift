@@ -69,12 +69,7 @@ struct GroupingSettingsView: View {
             VStack(alignment: .leading, spacing: ThemeTokens.sectionSpacing) {
                 topActionHeader
 
-                // 条件 Banner A：缺屏录降级 / 月度复审中断（不可关闭，直至恢复授权）
-                if controller.operationalMode == .degradedInPlace {
-                    degradedPermissionBanner
-                }
-
-                // 条件 Banner B：自动隐藏菜单栏兼容提示（可永久关闭）
+                // 条件 Banner：自动隐藏菜单栏兼容提示（可永久关闭）
                 if controller.permissionSnapshot.menuBarAutoHidden && !controller.preferences.autoHideNoticeDismissed {
                     autoHideMenuBarBanner
                 }
@@ -147,7 +142,7 @@ struct GroupingSettingsView: View {
             .buttonStyle(.bordered)
             .controlSize(.small)
             .disabled(controller.isSyncingMenuBar)
-            .accessibilityHint("同步顶部菜单栏最新分区并刷新图标缓存")
+            .accessibilityHint("同步顶部菜单栏最新分区并刷新应用列表")
 
             Button {
                 showUnmanagedHelpPopover.toggle()
@@ -174,40 +169,6 @@ struct GroupingSettingsView: View {
     }
 
     // MARK: - 条件 Banner
-
-    private var degradedPermissionBanner: some View {
-        HStack(alignment: .center, spacing: 10) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(ThemeTokens.statusWarningFg)
-                .accessibilityHidden(true)
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text("当前缺少屏幕录制权限，已自动降级为原位折叠/展开模式")
-                    .font(.headline)
-                    .foregroundStyle(ThemeTokens.textPrimary)
-                Text("授予权限后即可启用下方 Liquid Glass 二级悬浮条与实时图标预览。")
-                    .font(.callout)
-                    .foregroundStyle(ThemeTokens.textSecondary)
-            }
-
-            Spacer()
-
-            Button("开启屏幕录制权限") {
-                controller.permissionService.requestScreenRecordingAndOpenSettings()
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.small)
-        }
-        .padding(12)
-        .background(
-            RoundedRectangle(cornerRadius: ThemeTokens.cardCornerRadius)
-                .fill(ThemeTokens.statusWarningBg)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: ThemeTokens.cardCornerRadius)
-                .strokeBorder(ThemeTokens.statusWarningFg.opacity(0.35), lineWidth: 1)
-        )
-    }
 
     private var autoHideMenuBarBanner: some View {
         HStack(alignment: .top, spacing: 10) {
@@ -448,8 +409,7 @@ struct GroupingSettingsView: View {
                                 section: section,
                                 orderPosition: index + 1,
                                 totalInSection: items.count,
-                                capturedIcon: controller.capturedIconsByKey[item.itemKey],
-                                fallbackIcon: controller.appIconsByKey[item.itemKey],
+                                appIcon: controller.appIconsByKey[item.itemKey],
                                 isDragging: draggingItemKey == item.itemKey,
                                 onMoveSection: { destination in
                                     controller.moveItem(itemKey: item.itemKey, to: destination, at: nil)
@@ -617,8 +577,7 @@ private struct DraggableStorageChip: View {
     let section: MenuBarSection
     let orderPosition: Int
     let totalInSection: Int
-    let capturedIcon: CapturedMenuBarIcon?
-    let fallbackIcon: NSImage?
+    let appIcon: NSImage?
     let isDragging: Bool
     let onMoveSection: (MenuBarSection) -> Void
     let onNudge: (Int) -> Void
@@ -713,24 +672,34 @@ private struct DraggableStorageChip: View {
             RoundedRectangle(cornerRadius: 5)
                 .fill(ThemeTokens.surfaceCardInset)
 
-            if let captured = capturedIcon, captured.state == .valid, let cgImage = captured.image {
-                Image(decorative: cgImage, scale: 2.0)
-                    .interpolation(.high)
-                    .resizable()
-                    .aspectRatio(contentMode: .fit)
-                    .padding(2)
-            } else if let appIcon = fallbackIcon {
+            if item.bundleIdentifier == "com.apple.TextInputMenuAgent" {
+                Image(systemName: "keyboard")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(ThemeTokens.textPrimary)
+            } else if item.bundleIdentifier == "com.apple.Passwords.MenuBarExtra" {
+                Image(systemName: "key.fill")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(ThemeTokens.textPrimary)
+            } else if let appIcon {
                 Image(nsImage: appIcon)
                     .resizable()
                     .aspectRatio(contentMode: .fit)
                     .frame(width: 18, height: 18)
             } else {
-                Image(systemName: "app.dashed")
-                    .font(.system(size: 13))
-                    .foregroundStyle(ThemeTokens.textSecondary)
+                Text(firstVisibleInitial(of: item.appName))
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(ThemeTokens.textPrimary)
             }
         }
         .frame(width: 24, height: 24)
+    }
+
+    private func firstVisibleInitial(of text: String) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let first = trimmed.first else {
+            return "A"
+        }
+        return String(first).uppercased()
     }
 }
 

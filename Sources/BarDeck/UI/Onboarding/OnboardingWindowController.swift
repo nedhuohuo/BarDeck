@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// 首次两步权限引导窗控制器（520 × 472 居中浮动窗，禁用最小化/最大化）
+/// 首次单步权限引导窗控制器（520 × 472 居中浮动窗，禁用最小化/最大化）
 @MainActor
 final class OnboardingWindowController: NSWindowController, NSWindowDelegate {
     private unowned let controller: BarDeckController

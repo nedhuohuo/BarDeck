@@ -18,23 +18,19 @@ struct ScreenMenuBarGeometry: Equatable {
     let backingScaleFactor: Double
 }
 
-/// 自动隐藏菜单栏临时唤出状态（步骤完成后必须调用 `restoreCursor` 复原）
+/// 自动隐藏菜单栏临时唤出状态（供 Tier 2 点击转发使用，步骤完成后必须调用 `restoreCursor` 复原）
 struct MenuBarRevealToken {
     let didMoveCursor: Bool
     let savedCursorLocation: CGPoint?
 }
 
-/// 权限监听、TCC 主动登记、屏幕几何读取与自动隐藏菜单栏检测服务
+/// v2.0 单权限（仅辅助功能）监测、TCC 主动登记、屏幕几何读取与自动隐藏菜单栏唤出服务
 @MainActor
 final class PermissionService {
     private var onboardingPollTimer: Timer?
 
     func isAccessibilityTrusted() -> Bool {
         AXIsProcessTrusted()
-    }
-
-    func isScreenRecordingGranted() -> Bool {
-        CGPreflightScreenCaptureAccess()
     }
 
     /// 读取系统全局 `_HIHideMenuBar` 状态（判断是否开启「自动隐藏菜单栏」）
@@ -57,34 +53,26 @@ final class PermissionService {
     func currentSnapshot() -> PermissionSnapshot {
         PermissionSnapshot(
             accessibilityTrusted: isAccessibilityTrusted(),
-            screenRecordingGranted: isScreenRecordingGranted(),
             menuBarAutoHidden: isMenuBarAutoHidden()
         )
     }
 
-    /// 先主动向系统 TCC 登记（M0 避坑 #3），再打开系统设置 → 辅助功能页
+    /// 先主动向系统 TCC 登记，再打开系统设置 → 辅助功能页
     func requestAccessibilityAndOpenSettings() {
         let promptKey = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
         let options = [promptKey: true] as CFDictionary
         _ = AXIsProcessTrustedWithOptions(options)
-        openPrivacyPane(anchor: "Privacy_Accessibility")
-    }
-
-    /// 先主动调用 `CGRequestScreenCaptureAccess()` 完成 TCC 登记（M0 避坑 #3），再打开系统设置 → 屏幕录制页
-    func requestScreenRecordingAndOpenSettings() {
-        _ = CGRequestScreenCaptureAccess()
-        openPrivacyPane(anchor: "Privacy_ScreenCapture")
+        openAccessibilitySettingsOnly()
     }
 
     func openAccessibilitySettingsOnly() {
-        openPrivacyPane(anchor: "Privacy_Accessibility")
+        guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") else {
+            return
+        }
+        NSWorkspace.shared.open(url)
     }
 
-    func openScreenRecordingSettingsOnly() {
-        openPrivacyPane(anchor: "Privacy_ScreenCapture")
-    }
-
-    /// 引导窗打开期间每 500ms 轮询权限状态，授权后自动推进流程；关闭引导窗时务必停止
+    /// 引导窗打开期间每 500ms 轮询辅助功能状态，授权通过自动推进至完成态
     func startOnboardingPolling(onUpdate: @escaping @MainActor (PermissionSnapshot) -> Void) {
         stopOnboardingPolling()
         let timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
@@ -101,7 +89,7 @@ final class PermissionService {
         onboardingPollTimer = nil
     }
 
-    /// 读取指定屏幕（默认主屏）的菜单栏高度与刘海几何信息；无可用显示器时返回 `nil`，绝不编造假尺寸
+    /// 读取指定屏幕（默认主屏）的菜单栏高度与刘海几何信息；无可用显示器时返回 `nil`
     func readScreenGeometry(for targetScreen: NSScreen? = nil) -> ScreenMenuBarGeometry? {
         guard let screen = targetScreen ?? NSScreen.main ?? NSScreen.screens.first else {
             return nil
@@ -150,9 +138,7 @@ final class PermissionService {
         return nil
     }
 
-    /// 按顶部菜单栏带定位状态栏触发器所在屏幕（与 `MenuBarScanner.isTriggerFrame` 保持唯一真相源）：
-    /// `midX ∈ [minX - 4, maxX + 4]` 且 `midY ∈ [maxY - 60, maxY + 60]`，
-    /// 杜绝自动隐藏收起态下主屏触发器（`midY ≈ maxY + 16.5`）被误判落入正上方外接屏。
+    /// 按顶部菜单栏带定位状态栏触发器所在屏幕（防止自动隐藏收起态主屏触发器误落正上方外接屏）
     func screen(forMenuBarWindowFrame frame: CGRect) -> NSScreen? {
         let midX = Double(frame.midX)
         let midY = Double(frame.midY)
@@ -174,65 +160,7 @@ final class PermissionService {
         return bestScreen
     }
 
-    /// 采样指定屏幕（或默认主屏）顶部 Layer 25 状态栏窗口的中位 Y 坐标，兼容全部上下/左右多显示器
-    func sampleTopMenuBarMinY(for geometry: ScreenMenuBarGeometry? = nil) -> Double? {
-        if let geometry {
-            let primaryMaxY = Double(NSScreen.screens.first?.frame.maxY ?? geometry.screenFrame.maxY)
-            let cgTopY = primaryMaxY - Double(geometry.screenFrame.maxY)
-            return Self.sampleTopMenuBarMinY(
-                cgTopY: cgTopY,
-                screenMinX: Double(geometry.screenFrame.minX),
-                screenMaxX: Double(geometry.screenFrame.maxX)
-            )
-        }
-        return Self.sampleTopMenuBarMinY(cgTopY: 0.0, screenMinX: nil, screenMaxX: nil)
-    }
-
-    private nonisolated static func sampleTopMenuBarMinY(
-        cgTopY: Double,
-        screenMinX: Double?,
-        screenMaxX: Double?
-    ) -> Double? {
-        guard let infoList = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] else {
-            return nil
-        }
-
-        let minBandY = cgTopY - 60.0
-        let maxBandY = cgTopY + 10.0
-        var candidateYs: [Double] = []
-        for entry in infoList {
-            guard let layer = entry[kCGWindowLayer as String] as? Int, layer == 25 else {
-                continue
-            }
-            guard let boundsDict = entry[kCGWindowBounds as String] as? NSDictionary,
-                  let bounds = CGRect(dictionaryRepresentation: boundsDict) else {
-                continue
-            }
-            let h = Double(bounds.height)
-            let w = Double(bounds.width)
-            let y = Double(bounds.minY)
-            guard h >= 18.0 && h <= 45.0 && w > 0.0 && y >= minBandY && y <= maxBandY else {
-                continue
-            }
-            if let minX = screenMinX, let maxX = screenMaxX {
-                let midX = Double(bounds.midX)
-                guard midX >= minX - 2.0 && midX <= maxX + 2.0 else {
-                    continue
-                }
-            }
-            candidateYs.append(y)
-        }
-
-        guard !candidateYs.isEmpty else {
-            return nil
-        }
-        candidateYs.sort()
-        return candidateYs[candidateYs.count / 2]
-    }
-
-    /// 精确判断目标屏菜单栏此刻是否真正展开可见：
-    /// 必须存在至少 1 个目标屏 Layer 25 窗口同时满足 `minY >= cgTopY - 2.0` 且 `kCGWindowIsOnscreen == true`，
-    /// 且目标屏为主屏时进一步要求 `NSMenu.menuBarVisible() == true`（避免自动隐藏态下 y=0 但未 onscreen 的假可见）。
+    /// 判断目标屏菜单栏此刻是否展开可见（供 Tier 2 点击转发在自动隐藏模式下按需唤出）
     func isMenuBarCurrentlyVisible(on geometry: ScreenMenuBarGeometry) -> Bool {
         let primaryScreen = NSScreen.screens.first
         let isPrimary = primaryScreen.map { $0.frame == geometry.screenFrame } ?? false
@@ -286,8 +214,7 @@ final class PermissionService {
         return false
     }
 
-    /// 自动隐藏菜单栏模式下，先将光标移至目标屏 Quartz 真实顶边右上安全角唤出菜单栏，
-    /// 轮询直至 `isMenuBarCurrentlyVisible == true` 后再等待 `60ms` 让 WindowServer 完成帧合成（支持取消立即退出）
+    /// 自动隐藏菜单栏模式下，为 Tier 2 合成点击短暂唤出顶部菜单栏（支持取消立即退出）
     func ensureMenuBarRevealedIfNeeded(geometry: ScreenMenuBarGeometry, timeoutMs: Int = 500) async -> MenuBarRevealToken {
         guard !Task.isCancelled else {
             return MenuBarRevealToken(didMoveCursor: false, savedCursorLocation: nil)
@@ -297,7 +224,6 @@ final class PermissionService {
             return MenuBarRevealToken(didMoveCursor: false, savedCursorLocation: nil)
         }
 
-        // 将目标屏顶边换算为 Quartz 全局坐标系顶边，兼容全部上下/左右多显示器
         let primaryMaxY = Double(NSScreen.screens.first?.frame.maxY ?? geometry.screenFrame.maxY)
         let cgTopY = primaryMaxY - Double(geometry.screenFrame.maxY)
         let revealPoint = CGPoint(x: Double(geometry.screenFrame.maxX) - 24.0, y: cgTopY + 1.0)
@@ -315,30 +241,18 @@ final class PermissionService {
 
         let effectiveTimeoutMs = max(timeoutMs, 500)
         let deadline = Date().addingTimeInterval(Double(effectiveTimeoutMs) / 1000.0)
-        var didBecomeVisible = false
 
         while Date() < deadline {
             if Task.isCancelled {
                 break
             }
             if isMenuBarCurrentlyVisible(on: geometry) {
-                didBecomeVisible = true
                 break
             }
             do {
                 try await Task.sleep(nanoseconds: 25_000_000)
             } catch {
-                // Task 被取消时立即跳出，避免在 @MainActor 上空转死循环
                 break
-            }
-        }
-
-        // 命中可见后再额外等待 60ms，确保 WindowServer 完成展开动画与帧合成再抓图
-        if didBecomeVisible && !Task.isCancelled {
-            do {
-                try await Task.sleep(nanoseconds: 60_000_000)
-            } catch {
-                // 忽略取消，立即返回交由调用方复原光标
             }
         }
 
@@ -351,12 +265,5 @@ final class PermissionService {
             return
         }
         CGWarpMouseCursorPosition(saved)
-    }
-
-    private func openPrivacyPane(anchor: String) {
-        guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(anchor)") else {
-            return
-        }
-        NSWorkspace.shared.open(url)
     }
 }

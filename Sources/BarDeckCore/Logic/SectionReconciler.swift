@@ -163,18 +163,28 @@ public enum SectionReconciler {
         friendlyBundleDisplayNames[bundleID]
     }
 
-    /// 判断是否为受 macOS 保护、不可移入二级悬浮栏或彻底隐藏的系统固定项（AC-06）
+    /// 判断是否为受 macOS 保护、不可移入二级菜单或彻底隐藏的系统固定项（AC-06；免屏录时支持按 Control Center AX 属性识别）
     public static func isSystemLockedItem(
         cgWindowName: String?,
         ownerName: String,
-        bundleIdentifier: String?
+        bundleIdentifier: String?,
+        axIdentifier: String? = nil,
+        axDescription: String? = nil
     ) -> Bool {
         if let bundleID = bundleIdentifier, lockedBundleIdentifiers.contains(bundleID) {
             return true
         }
-        if let rawName = cgWindowName?.trimmingCharacters(in: .whitespacesAndNewlines), !rawName.isEmpty {
-            let isCCOwned = isControlCenterOwned(ownerName: ownerName, bundleIdentifier: bundleIdentifier)
-            if isCCOwned && (lockedExactWindowNames.contains(rawName) || rawName.hasPrefix("BentoBox")) {
+        let isCCOwned = isControlCenterOwned(ownerName: ownerName, bundleIdentifier: bundleIdentifier)
+        if isCCOwned {
+            if let rawName = cgWindowName?.trimmingCharacters(in: .whitespacesAndNewlines), !rawName.isEmpty {
+                if lockedExactWindowNames.contains(rawName) || rawName.hasPrefix("BentoBox") {
+                    return true
+                }
+            }
+            if let axModule = resolveControlCenterModuleFromAX(
+                axIdentifier: axIdentifier,
+                axDescription: axDescription
+            ), axModule.isLocked {
                 return true
             }
         }
@@ -182,6 +192,53 @@ public enum SectionReconciler {
             return true
         }
         return false
+    }
+
+    /// 免屏幕录制权限场景下，依据 Control Center 项的 `axIdentifier` / `axDescription` 精准识别原生系统模块
+    private static func resolveControlCenterModuleFromAX(
+        axIdentifier: String?,
+        axDescription: String?
+    ) -> (moduleKey: String, displayName: String, isLocked: Bool)? {
+        let combined = [axIdentifier, axDescription]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        guard !combined.isEmpty else {
+            return nil
+        }
+        let lower = combined.lowercased()
+
+        if lower.contains("clock") || combined.contains("时钟") {
+            return ("Clock", "时钟", true)
+        }
+        if lower.contains("bentobox") || lower.contains("controlcenter") || lower.contains("control center") || combined.contains("控制中心") {
+            return ("BentoBox-0", "控制中心", true)
+        }
+        if lower.contains("wifi") || lower.contains("wi-fi") || combined.contains("无线局域网") {
+            return ("WiFi", "Wi-Fi", true)
+        }
+        if lower.contains("battery") || combined.contains("电池") {
+            return ("Battery", "电池", true)
+        }
+        if lower.contains("siri") {
+            return ("Siri", "Siri", true)
+        }
+        if lower.contains("spotlight") || combined.contains("聚焦") {
+            return ("Spotlight", "聚焦搜索", true)
+        }
+        if lower.contains("audiovideo") || lower.contains("privacy") || combined.contains("隐私") {
+            return ("PrivacyIndicator", "隐私指示器", true)
+        }
+        if lower.contains("screencapture") || combined.contains("屏幕录制") {
+            return ("ScreenCapture", "屏幕录制指示器", true)
+        }
+        if lower.contains("sound") || lower.contains("volume") || combined.contains("声音") || combined.contains("音量") {
+            return ("Sound", "声音", false)
+        }
+        if lower.contains("focus") || combined.contains("专注") {
+            return ("FocusModes", "专注模式", false)
+        }
+        return nil
     }
 
     /// 将扫描层原始窗口数据规范化为具备稳定 `itemKey` 的在线项。
@@ -218,16 +275,22 @@ public enum SectionReconciler {
                 $0.lowercased() != controlCenterBundleIdentifier
             } ?? false
             let isCCOwned = isControlCenterOwned(ownerName: raw.ownerName, bundleIdentifier: effectiveBundleID)
-            // 仅 Control Center 原生模块允许归入 system.cc.*；排除 Item-<数字> / statusitem 泛用名及任何第三方 bundleID
+            let ccAXModule = (isCCOwned && !isThirdPartyBundleID)
+                ? resolveControlCenterModuleFromAX(axIdentifier: raw.axIdentifier, axDescription: raw.axDescription)
+                : nil
+
+            // 仅 Control Center 原生模块允许归入 system.cc.*；无屏录权限 cgWindowName 为空时支持按 AX 属性识别
+            let hasNativeWindowName = !trimmedWindowName.isEmpty && !isGenericWindowName(trimmedWindowName)
             let isControlCenterNative = isCCOwned
                 && !isThirdPartyBundleID
-                && !trimmedWindowName.isEmpty
-                && !isGenericWindowName(trimmedWindowName)
+                && (hasNativeWindowName || ccAXModule != nil)
 
             let locked = isSystemLockedItem(
                 cgWindowName: raw.cgWindowName,
                 ownerName: raw.ownerName,
-                bundleIdentifier: effectiveBundleID
+                bundleIdentifier: effectiveBundleID,
+                axIdentifier: raw.axIdentifier,
+                axDescription: raw.axDescription
             )
 
             let itemKey: String
@@ -235,13 +298,16 @@ public enum SectionReconciler {
             let isNameFallback: Bool
 
             if isControlCenterNative {
-                let candidateKey = "system.cc.\(trimmedWindowName)"
+                let moduleToken = hasNativeWindowName ? trimmedWindowName : (ccAXModule?.moduleKey ?? trimmedWindowName)
+                let candidateKey = "system.cc.\(moduleToken)"
                 if usedKeys.contains(candidateKey) {
                     itemKey = "\(candidateKey)::\(raw.windowID)"
                 } else {
                     itemKey = candidateKey
                 }
-                displayName = controlCenterDisplayName(for: trimmedWindowName)
+                displayName = hasNativeWindowName
+                    ? controlCenterDisplayName(for: trimmedWindowName)
+                    : (ccAXModule?.displayName ?? controlCenterDisplayName(for: moduleToken))
                 isNameFallback = false
             } else if let bundleID = effectiveBundleID, !bundleID.isEmpty {
                 let trimmedAXID = raw.axIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""

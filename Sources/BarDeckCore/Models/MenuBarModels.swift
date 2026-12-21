@@ -3,7 +3,7 @@ import Foundation
 
 /// 菜单栏图标三区分组语义：
 /// - `visible`: 物理位于顶部 BarDeck 分隔符右侧（由系统原生 Command + 拖拽决定，设置页只读同步）
-/// - `secondary`: 位于分隔符左侧且归入二级悬浮条展示
+/// - `secondary`: 位于分隔符左侧且归入二级应用菜单展示
 /// - `hidden`: 位于分隔符左侧且彻底隐藏（仅在设置页可见）
 public enum MenuBarSection: String, Codable, CaseIterable, Sendable, Equatable {
     case visible
@@ -48,6 +48,7 @@ public struct RawScannedMenuBarItem: Equatable, Sendable {
     public let cgWindowName: String?
     public let axTitle: String?
     public let axIdentifier: String?
+    public let axDescription: String?
     public let appDisplayName: String?
     /// CG 屏幕坐标系（左上角原点）下的窗口外接矩形
     public let bounds: CGRect
@@ -60,6 +61,7 @@ public struct RawScannedMenuBarItem: Equatable, Sendable {
         cgWindowName: String?,
         axTitle: String?,
         axIdentifier: String?,
+        axDescription: String? = nil,
         appDisplayName: String?,
         bounds: CGRect
     ) {
@@ -70,6 +72,7 @@ public struct RawScannedMenuBarItem: Equatable, Sendable {
         self.cgWindowName = cgWindowName
         self.axTitle = axTitle
         self.axIdentifier = axIdentifier
+        self.axDescription = axDescription
         self.appDisplayName = appDisplayName
         self.bounds = bounds
     }
@@ -117,12 +120,4 @@ public struct ScannedMenuBarItem: Equatable, Hashable, Identifiable, Sendable {
         self.isSystemLocked = isSystemLocked
         self.bounds = bounds
     }
-}
-
-/// 单帧内存抓图状态（严禁落盘）
-public enum IconCaptureState: Equatable, Sendable {
-    case pending
-    case valid
-    case blankFallback
-    case failed
 }

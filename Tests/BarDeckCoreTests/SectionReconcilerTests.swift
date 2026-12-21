@@ -899,4 +899,180 @@ final class SectionReconcilerTests: XCTestCase {
         XCTAssertEqual(normalized[1].itemKey, "com.apple.Passwords.MenuBarExtra::slot::0")
         XCTAssertFalse(normalized[1].isSystemLocked)
     }
+
+    func testControlCenterSystemItemsRecognizedAndLockedViaAXWithoutCGWindowName() {
+        // 免屏幕录制权限场景下，CGWindowList 返回的 cgWindowName 为 nil，须仅凭 AX axIdentifier/axDescription 识别与锁定
+        XCTAssertTrue(
+            SectionReconciler.isSystemLockedItem(
+                cgWindowName: nil,
+                ownerName: "Control Center",
+                bundleIdentifier: "com.apple.controlcenter",
+                axIdentifier: "com.apple.menuextra.clock",
+                axDescription: nil
+            )
+        )
+        XCTAssertTrue(
+            SectionReconciler.isSystemLockedItem(
+                cgWindowName: nil,
+                ownerName: "ControlCenter",
+                bundleIdentifier: nil,
+                axIdentifier: nil,
+                axDescription: "控制中心"
+            )
+        )
+        XCTAssertTrue(
+            SectionReconciler.isSystemLockedItem(
+                cgWindowName: nil,
+                ownerName: "Control Center",
+                bundleIdentifier: "com.apple.controlcenter",
+                axIdentifier: "com.apple.menuextra.wifi",
+                axDescription: "Wi-Fi"
+            )
+        )
+        XCTAssertTrue(
+            SectionReconciler.isSystemLockedItem(
+                cgWindowName: nil,
+                ownerName: "Control Center",
+                bundleIdentifier: "com.apple.controlcenter",
+                axIdentifier: nil,
+                axDescription: "电池"
+            )
+        )
+        XCTAssertTrue(
+            SectionReconciler.isSystemLockedItem(
+                cgWindowName: nil,
+                ownerName: "Control Center",
+                bundleIdentifier: "com.apple.controlcenter",
+                axIdentifier: "AudioVideoModule",
+                axDescription: nil
+            )
+        )
+        // 第三方应用即便 axDescription 含 Battery/Clock 也不得被误锁
+        XCTAssertFalse(
+            SectionReconciler.isSystemLockedItem(
+                cgWindowName: nil,
+                ownerName: "Control Center",
+                bundleIdentifier: "com.thirdparty.battery",
+                axIdentifier: "BatteryWidget",
+                axDescription: "电池"
+            )
+        )
+
+        let normalized = SectionReconciler.normalize(rawItems: [
+            RawScannedMenuBarItem(
+                windowID: 960,
+                ownerPID: 100,
+                ownerName: "Control Center",
+                bundleIdentifier: "com.apple.controlcenter",
+                cgWindowName: nil,
+                axTitle: nil,
+                axIdentifier: "com.apple.menuextra.clock",
+                axDescription: "时钟",
+                appDisplayName: "控制中心",
+                bounds: CGRect(x: 900, y: 0, width: 80, height: 24)
+            ),
+            RawScannedMenuBarItem(
+                windowID: 961,
+                ownerPID: 100,
+                ownerName: "Control Center",
+                bundleIdentifier: "com.apple.controlcenter",
+                cgWindowName: nil,
+                axTitle: nil,
+                axIdentifier: "BentoBox",
+                axDescription: "控制中心",
+                appDisplayName: "控制中心",
+                bounds: CGRect(x: 990, y: 0, width: 32, height: 24)
+            ),
+            RawScannedMenuBarItem(
+                windowID: 962,
+                ownerPID: 100,
+                ownerName: "Control Center",
+                bundleIdentifier: "com.apple.controlcenter",
+                cgWindowName: nil,
+                axTitle: nil,
+                axIdentifier: nil,
+                axDescription: "无线局域网",
+                appDisplayName: "控制中心",
+                bounds: CGRect(x: 1030, y: 0, width: 28, height: 24)
+            ),
+            RawScannedMenuBarItem(
+                windowID: 963,
+                ownerPID: 100,
+                ownerName: "Control Center",
+                bundleIdentifier: "com.apple.controlcenter",
+                cgWindowName: nil,
+                axTitle: nil,
+                axIdentifier: nil,
+                axDescription: "声音",
+                appDisplayName: "控制中心",
+                bounds: CGRect(x: 700, y: 0, width: 28, height: 24)
+            ),
+            RawScannedMenuBarItem(
+                windowID: 964,
+                ownerPID: 100,
+                ownerName: "Control Center",
+                bundleIdentifier: "com.apple.controlcenter",
+                cgWindowName: nil,
+                axTitle: nil,
+                axIdentifier: nil,
+                axDescription: "专注模式",
+                appDisplayName: "控制中心",
+                bounds: CGRect(x: 740, y: 0, width: 28, height: 24)
+            ),
+            RawScannedMenuBarItem(
+                windowID: 965,
+                ownerPID: 400,
+                ownerName: "Control Center",
+                bundleIdentifier: "com.thirdparty.battery",
+                cgWindowName: nil,
+                axTitle: nil,
+                axIdentifier: "main",
+                axDescription: "电池",
+                appDisplayName: "BatteryBuddy",
+                bounds: CGRect(x: 650, y: 0, width: 28, height: 24)
+            )
+        ])
+
+        let byWindowID = Dictionary(uniqueKeysWithValues: normalized.map { ($0.windowID, $0) })
+
+        XCTAssertEqual(byWindowID[960]?.itemKey, "system.cc.Clock")
+        XCTAssertEqual(byWindowID[960]?.appName, "时钟")
+        XCTAssertEqual(byWindowID[960]?.isSystemLocked, true)
+
+        XCTAssertEqual(byWindowID[961]?.itemKey, "system.cc.BentoBox-0")
+        XCTAssertEqual(byWindowID[961]?.appName, "控制中心")
+        XCTAssertEqual(byWindowID[961]?.isSystemLocked, true)
+
+        XCTAssertEqual(byWindowID[962]?.itemKey, "system.cc.WiFi")
+        XCTAssertEqual(byWindowID[962]?.appName, "Wi-Fi")
+        XCTAssertEqual(byWindowID[962]?.isSystemLocked, true)
+
+        XCTAssertEqual(byWindowID[963]?.itemKey, "system.cc.Sound")
+        XCTAssertEqual(byWindowID[963]?.appName, "声音")
+        XCTAssertEqual(byWindowID[963]?.isSystemLocked, false)
+
+        XCTAssertEqual(byWindowID[964]?.itemKey, "system.cc.FocusModes")
+        XCTAssertEqual(byWindowID[964]?.appName, "专注模式")
+        XCTAssertEqual(byWindowID[964]?.isSystemLocked, false)
+
+        XCTAssertEqual(byWindowID[965]?.itemKey, "com.thirdparty.battery::id::main")
+        XCTAssertEqual(byWindowID[965]?.appName, "BatteryBuddy")
+        XCTAssertEqual(byWindowID[965]?.isSystemLocked, false)
+
+        // 对账时即使 Clock/BentoBox/WiFi 坐标位于 triggerMinX (1100) 左侧，也必须被强制锁定在 visibleItems
+        let reconciled = SectionReconciler.reconcile(
+            scanned: normalized,
+            persisted: [],
+            triggerMinX: 1100.0,
+            ownWindowIDs: []
+        )
+        XCTAssertEqual(
+            reconciled.visibleItems.map(\.itemKey),
+            ["system.cc.Clock", "system.cc.BentoBox-0", "system.cc.WiFi"]
+        )
+        XCTAssertEqual(
+            reconciled.secondaryItems.map(\.itemKey),
+            ["com.thirdparty.battery::id::main", "system.cc.Sound", "system.cc.FocusModes"]
+        )
+    }
 }

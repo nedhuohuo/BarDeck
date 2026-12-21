@@ -97,13 +97,13 @@ struct GeneralSettingsView: View {
 
                 Divider()
 
-                // 悬停顶部空白自动展开（默认关闭，250ms 防误触）
+                // 鼠标悬停 BarDeck 图标自动展开（默认关闭，停留 150ms 展开，移走 280ms 自动收起）
                 HStack(alignment: .center) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("悬停顶部空白处自动展开")
+                        Text("鼠标悬停 BarDeck 图标自动展开（移走自动收起）")
                             .font(.body)
                             .foregroundStyle(ThemeTokens.textPrimary)
-                        Text("将指针停留在顶部菜单栏空白处约 250ms 后自动展开二级悬浮条，避免切换浏览器标签时误触")
+                        Text("将指针停留在顶部 BarDeck 图标约 150ms 自动展开二级应用菜单，移开指针后自动收起")
                             .font(.callout)
                             .foregroundStyle(ThemeTokens.textSecondary)
                     }
@@ -117,7 +117,7 @@ struct GeneralSettingsView: View {
                     )
                     .labelsHidden()
                     .toggleStyle(.switch)
-                    .accessibilityLabel("悬停顶部空白处自动展开")
+                    .accessibilityLabel("鼠标悬停 BarDeck 图标自动展开（移走自动收起）")
                 }
             }
         }
